@@ -1,0 +1,33 @@
+# app name is set interactively by `fly launch` / `fly apps create` — replace below once known
+app = "bait-al-minhaj-ai"
+primary_region = "iad"
+
+[build]
+
+[env]
+  APP_HOST = "0.0.0.0"
+  APP_PORT = "8000"
+  DATABASE_URL = "sqlite:////app/data/conversations.db"
+  LISTINGS_FILE = "data/BaitAlMinhaj_Vacancies_AI_READY.xlsx"
+
+[[mounts]]
+  source = "bait_al_minhaj_data"
+  destination = "/app/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

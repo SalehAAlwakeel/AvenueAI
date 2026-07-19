@@ -1,0 +1,122 @@
+# Bait Al-Minhaj WhatsApp AI Agent
+
+Automated WhatsApp customer support for **Bait Al-Minhaj Holding Company** using Meta Cloud API, FastAPI, OpenAI, and your database.
+
+```
+Customer → WhatsApp → Meta Cloud API → /webhook/whatsapp → OpenAI → reply
+```
+
+---
+
+## Quick start
+
+### 1. Install dependencies
+
+```powershell
+cd C:\Bait_Al-Minhaj_AI
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env
+```
+
+### 2. Fill in `.env`
+
+| Variable | Where to find it |
+|----------|------------------|
+| `WHATSAPP_ACCESS_TOKEN` | Meta App → WhatsApp → API Setup (or System User permanent token) |
+| `WHATSAPP_PHONE_NUMBER_ID` | Meta App → WhatsApp → API Setup |
+| `WHATSAPP_BUSINESS_ACCOUNT_ID` | Meta App → WhatsApp → API Setup |
+| `WHATSAPP_VERIFY_TOKEN` | **You create this** — any random secret string (e.g. `bait_minhaj_webhook_2026`) |
+| `WHATSAPP_APP_SECRET` | Meta App Dashboard → Settings → Basic → App Secret |
+| `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
+| `DATABASE_URL` | Your vacant database connection string (see below) |
+
+**PostgreSQL example:**
+```
+DATABASE_URL=postgresql://username:password@your-host:5432/your_database
+```
+
+On startup the app creates two tables automatically: `conversations` and `messages`.
+
+### 3. Run the server
+
+```powershell
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+Verify: [http://localhost:8000/health](http://localhost:8000/health) → `{"status":"ok"}`
+
+---
+
+## Configure Webhooks (your current step)
+
+Meta requires a **public HTTPS URL**. For local testing, use a tunnel:
+
+```powershell
+# Option A — ngrok
+ngrok http 8000
+
+# Option B — Cloudflare Tunnel
+cloudflared tunnel --url http://localhost:8000
+```
+
+Copy the HTTPS URL (e.g. `https://abc123.ngrok-free.app`).
+
+### In the Meta dashboard (screenshot step)
+
+1. **Callback URL:** `https://YOUR-PUBLIC-URL/webhook/whatsapp`
+2. **Verify token:** exact same value as `WHATSAPP_VERIFY_TOKEN` in your `.env`
+3. Leave **Attach a client certificate** off (unless you have one)
+4. Click **Verify and save**
+5. Subscribe to the **messages** webhook field
+
+> **Note:** While your app is unpublished, only test webhooks from the dashboard are delivered. Publish the app for production traffic.
+
+### Test it
+
+1. Send a WhatsApp message to your business number.
+2. You should get an AI reply within a few seconds.
+3. Try Arabic: "أبحث عن شقة للإيجار في الرياض"
+4. Try escalation: "أريد التحدث مع موظف"
+
+---
+
+## Production deployment
+
+Deploy to any HTTPS host (Railway, Fly.io, AWS, Azure, etc.):
+
+**Start command:**
+```
+uvicorn app.main:app --host 0.0.0.0 --port $PORT
+```
+
+Set all `.env` variables in your hosting dashboard, then point the Meta webhook Callback URL to your production URL.
+
+---
+
+## API endpoints
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/webhook/whatsapp` | Meta webhook verification |
+| POST | `/webhook/whatsapp` | Incoming messages |
+| GET | `/health` | Uptime check |
+
+---
+
+## Database schema
+
+| Table | Purpose |
+|-------|---------|
+| `conversations` | One row per WhatsApp user (wa_id, name, ai/human status) |
+| `messages` | Full chat history (user + assistant messages, deduplicated) |
+
+---
+
+## Next upgrades
+
+- Load live property listings from your database
+- Admin dashboard for human agents
+- Voice note transcription
+- WhatsApp template messages for outbound campaigns

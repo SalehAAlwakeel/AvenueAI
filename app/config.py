@@ -1,0 +1,47 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    whatsapp_access_token: str
+    whatsapp_phone_number_id: str
+    whatsapp_business_account_id: str = ""
+    whatsapp_verify_token: str
+    whatsapp_app_secret: str
+
+    openai_api_key: str
+    openai_model: str = "gpt-4o-mini"
+    openai_chat_model: str = "gpt-4o"
+    openai_router_model: str = "gpt-4o-mini"
+    smart_ai_enabled: bool = True
+
+    app_host: str = "0.0.0.0"
+    app_port: int = 8000
+    database_url: str = "sqlite:///./data/conversations.db"
+    listings_file: str = "data/BaitAlMinhaj_Vacancies_AI_READY.xlsx"
+
+    business_name: str = "Bait Al-Minhaj Holding Company"
+    agent_phone: str = "+966562662000"
+    business_description: str = (
+        "A Saudi national investment and real estate development company founded in 2002, "
+        "based in Riyadh. We specialize in property sales, rentals, investment opportunities, "
+        "and real estate project development across Riyadh and Saudi Arabia."
+    )
+    business_phone: str = "+966 9200 01933"
+    business_website: str = "https://avenue.sa"
+    escalation_keywords: str = (
+        "speak to human,talk to agent,real person,manager,"
+        "موظف,بشري,مدير,اتصل,تواصل مع موظف"
+    )
+
+    @property
+    def escalation_keyword_list(self) -> list[str]:
+        return [k.strip().lower() for k in self.escalation_keywords.split(",") if k.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
