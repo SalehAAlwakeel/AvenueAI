@@ -4,19 +4,26 @@ from app.config import Settings
 from app.i18n import detect_lang
 from app.listings import filter_listings, get_effective_rent, load_live_listings
 from app.models import Conversation
+from app.ai import generate_reply
 from app.query_classifier import (
     classify_query,
+    extract_area_sqm,
+    extract_bedrooms,
     extract_criteria,
     extract_property_selection,
-    is_budget_skip,
+    is_affirmative,
+    is_detail_skip,
+    is_greeting_message,
     is_more_info_request,
+    is_rent_intent,
+    is_visit_request,
 )
 from app.reply_layer import (
     PAGE_SIZE,
     build_ask_district_prompt,
     format_price_line,
     generate_listing_reply,
-    handle_more_info,
+    handle_unit_followup,
 )
 
 
@@ -70,29 +77,60 @@ def test_specific_queries_classified_as_specific():
     assert classify_query("3 bedroom apartment") == "SPECIFIC"
 
 
-# ---- Guided flow: type → district → budget → best matches ----
+# ---- Guided flow: type → district → bedrooms/area → best matches ----
+
+
+def test_welcome_message_asks_type(settings: Settings, conversation: Conversation):
+    reply, state = generate_listing_reply(settings, "السلام عليكم", conversation)
+    assert "السلام عليكم ورحمة الله وبركاته" in reply
+    assert "سكن، معارض أو مكاتب" in reply
+    assert conversation.flow_stage == "type"
+
+
+def test_hello_mid_flow_restarts_at_type(settings: Settings, conversation: Conversation):
+    """If prefs were left from a previous search, hello must not ask for area."""
+    conversation.flow_stage = "detail"
+    conversation.pref_unit_type = "office"
+    conversation.pref_district_en = "Al Olaya"
+    assert is_greeting_message("hello")
+
+    payload = generate_reply(settings, [], "hello", conversation)
+    assert "area" not in payload.text.lower() and "المساحة" not in payload.text
+    assert "housing" in payload.text.lower() or "سكن" in payload.text
+    assert conversation.flow_stage == "type"
+    assert conversation.pref_unit_type is None
+    assert conversation.pref_district_en is None
+
+
+def test_numeric_reply_keeps_english_language(settings: Settings, conversation: Conversation):
+    reply, _ = run_flow(settings, conversation, ["showroom", "Al Mursalat", "200"])
+    assert conversation.pref_lang == "en"
+    assert "ريال" not in reply
+    assert "SAR" in reply or "sqm" in reply or "more info" in reply.lower() or "Do you need" in reply
+
 
 
 def test_broad_query_asks_for_type_first(settings: Settings, conversation: Conversation):
     reply, state = generate_listing_reply(settings, "وش المتوفر عندكم؟", conversation)
     assert "BM-" not in reply
-    assert "أي نوع" in reply or "نوع" in reply
+    assert "سكن" in reply and "معارض" in reply and "مكاتب" in reply
     assert conversation.flow_stage == "type"
 
 
 def test_broad_query_english_asks_for_type_in_english(settings: Settings, conversation: Conversation):
     reply, state = generate_listing_reply(settings, "What units are available?", conversation)
-    assert "type" in reply.lower()
+    assert "housing" in reply.lower() or "apartment" in reply.lower()
     assert "أي" not in reply
     assert conversation.flow_stage == "type"
 
 
 def test_type_answer_asks_for_district_with_counts(settings: Settings, conversation: Conversation):
-    reply, state = run_flow(settings, conversation, ["وش المتوفر عندكم؟", "شقة"])
+    reply, state = run_flow(settings, conversation, ["وش المتوفر عندكم؟", "سكن"])
     assert conversation.flow_stage == "district"
     assert conversation.pref_unit_type == "apartment"
-    assert "الملز" in reply  # only district with apartments
-    assert "الخرج" not in reply  # Kharj has no apartments
+    assert "الملز" in reply
+    assert "الخرج" not in reply
+    assert "حي أو مدينة" in reply
 
 
 def test_numeric_type_answer_accepted(settings: Settings, conversation: Conversation):
@@ -101,22 +139,36 @@ def test_numeric_type_answer_accepted(settings: Settings, conversation: Conversa
     assert conversation.flow_stage == "district"
 
 
-def test_district_answer_asks_for_budget(settings: Settings, conversation: Conversation):
+def test_menu_2_is_showroom(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["السلام عليكم", "2"])
+    assert conversation.pref_unit_type == "showroom"
+    assert conversation.flow_stage == "district"
+
+
+def test_district_answer_asks_for_bedrooms_for_apartment(settings: Settings, conversation: Conversation):
     reply, state = run_flow(settings, conversation, ["وش المتوفر عندكم؟", "شقة", "الملز"])
-    assert conversation.flow_stage == "budget"
-    assert "ميزانيتك" in reply
+    assert conversation.flow_stage == "detail"
+    assert "غرف النوم" in reply
 
 
-def test_budget_answer_shows_best_matches(settings: Settings, conversation: Conversation):
-    reply, state = run_flow(settings, conversation, ["وش المتوفر عندكم؟", "شقة", "الملز", "50000"])
+def test_district_answer_asks_for_area_for_office(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["أبغى أستأجر", "مكتب", "العليا"])
+    assert conversation.flow_stage == "detail"
+    assert "المساحة" in reply
+    assert "متر" in reply
+
+
+def test_bedrooms_answer_shows_best_matches(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["وش المتوفر عندكم؟", "شقة", "الملز", "2"])
     assert conversation.flow_stage == "shown"
     assert reply.count("🏠") <= PAGE_SIZE
     assert "🏠" in reply
     assert state is not None
     assert state.match_ids
+    assert conversation.pref_bedrooms == 2.0
 
 
-def test_budget_skip_shows_all_options(settings: Settings, conversation: Conversation):
+def test_detail_skip_shows_all_options(settings: Settings, conversation: Conversation):
     reply, state = run_flow(settings, conversation, ["what do you have?", "apartment", "Malaz", "any"])
     assert conversation.flow_stage == "shown"
     assert "🏠" in reply
@@ -124,27 +176,30 @@ def test_budget_skip_shows_all_options(settings: Settings, conversation: Convers
     assert len(state.match_ids) == 13  # all Malaz apartments
 
 
-def test_full_query_skips_to_budget(settings: Settings, conversation: Conversation):
+def test_full_query_skips_to_detail(settings: Settings, conversation: Conversation):
     reply, state = generate_listing_reply(settings, "شقق الملز", conversation)
-    assert conversation.flow_stage == "budget"
+    assert conversation.flow_stage == "detail"
     assert conversation.pref_unit_type == "apartment"
     assert conversation.pref_district_en == "Al Malaz"
+    assert "غرف النوم" in reply
 
 
-def test_full_query_with_budget_shows_results_immediately(settings: Settings, conversation: Conversation):
-    reply, state = generate_listing_reply(settings, "شقة في الملز بميزانية 50000", conversation)
+def test_explicit_bedrooms_in_query_shows_results(settings: Settings, conversation: Conversation):
+    reply, state = generate_listing_reply(settings, "شقة في الملز 2 غرف", conversation)
     assert conversation.flow_stage == "shown"
     assert "🏠" in reply
     assert reply.count("🏠") <= PAGE_SIZE
 
 
-def test_budget_sorted_by_fit(settings: Settings, conversation: Conversation):
-    reply, state = run_flow(settings, conversation, ["شقة في الملز بميزانية 47000"])
+def test_office_area_filters_and_sorts(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["مكتب في العليا", "100"])
+    assert conversation.flow_stage == "shown"
     assert state is not None
     listings = load_live_listings(settings)
     lookup = {row["id"]: row for row in listings}
     first = lookup[state.match_ids[0]]
-    assert get_effective_rent(first) == 47000
+    assert first.get("type") == "office"
+    assert first.get("district_en") == "Al Olaya"
 
 
 def test_office_district_options_exclude_kharj(settings: Settings, conversation: Conversation):
@@ -171,7 +226,7 @@ def test_paging_returns_next_page(settings: Settings, conversation: Conversation
 
 def test_unserved_district_gets_sorry_and_closest(settings: Settings, conversation: Conversation):
     reply, state = generate_listing_reply(settings, "عندكم شي في النرجس؟", conversation)
-    assert "ما عندنا حالياً عقارات متاحة في حي النرجس" in reply
+    assert "لا تتوفر لدينا حالياً عقارات في حي النرجس" in reply
     assert "أقرب الوحدات" in reply
     assert state is not None
     assert "النرجس" not in reply.split("أقرب")[1]
@@ -181,24 +236,36 @@ def test_zero_type_match_in_served_district_offers_alternatives(
     settings: Settings, conversation: Conversation
 ):
     reply, state = run_flow(settings, conversation, ["شقة في الخرج", "مفتوح"])
-    assert "نفس الحي" in reply or "أقرب" in reply or "ما عندي" in reply
+    assert "نفس الحي" in reply or "أقرب" in reply or "لا تتوفر" in reply or "لم أجد" in reply
     assert state is not None
 
 
-# ---- More info → photos + escalation ----
+# ---- More info → video + visit/rent contacts ----
 
 
 def test_more_info_detection():
     assert is_more_info_request("I want more info on the first one")
     assert is_more_info_request("أبغى تفاصيل أكثر عن الشقة الأولى")
     assert is_more_info_request("send me photos")
+    assert is_affirmative("نعم")
+    assert is_visit_request("أبي أزور الوحدة")
+    assert is_rent_intent("أبي أستأجر")
     assert not is_more_info_request("وش المتوفر عندكم؟")
 
 
-def test_budget_skip_detection():
-    assert is_budget_skip("any")
-    assert is_budget_skip("مفتوح")
-    assert not is_budget_skip("50000")
+def test_detail_skip_detection():
+    assert is_detail_skip("any")
+    assert is_detail_skip("مفتوح")
+    assert not is_detail_skip("50000")
+
+
+def test_extract_bedrooms_and_area():
+    assert extract_bedrooms("2 غرف") == 2
+    assert extract_bedrooms("3", allow_bare=True) == 3
+    assert extract_bedrooms("3", allow_bare=False) is None
+    assert extract_area_sqm("مساحة 120") == 120
+    assert extract_area_sqm("100", allow_bare=True) == 100
+    assert extract_area_sqm("100", allow_bare=False) is None
 
 
 def test_property_selection_by_ordinal(listings: list[dict]):
@@ -216,24 +283,56 @@ def test_property_selection_by_unit_number(listings: list[dict]):
     assert extract_property_selection(f"تفاصيل شقة رقم {unit_number}", shown) == target
 
 
-def test_more_info_escalates_to_agent(settings: Settings, conversation: Conversation):
-    reply, state = run_flow(settings, conversation, ["شقة في الملز بميزانية 50000"])
+def test_cards_ask_for_more_info_not_viewing(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
+    assert "معلومات إضافية" in reply
+    assert "معاينة" not in reply
+    assert state is not None
+
+
+def test_more_info_sends_contacts_not_escalation(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
     conversation.listing_match_ids = ",".join(state.match_ids)
     conversation.listing_offset = state.offset
 
-    payload = handle_more_info(settings, "أبغى تفاصيل أكثر عن الأولى", conversation)
+    payload = handle_unit_followup(settings, "نعم عن الأولى", conversation)
     assert payload is not None
-    assert payload.escalated is True
-    assert settings.agent_phone in payload.text
-    assert conversation.status == "human"
+    assert payload.escalated is False
+    assert conversation.status != "human"
+    assert "+966592662000" in payload.text or settings.ceo_phone in payload.text
+    assert "مدير المبنى" in payload.text
+    assert "الاستئجار" in payload.text
+
+
+def test_visit_returns_manager_phone(settings: Settings, conversation: Conversation):
+    live = load_live_listings(settings)
+    target = next(row for row in live if row.get("district_en") == "Al Malaz")
+    target["building_manager_phone"] = "+966500000001"
+    conversation.listing_match_ids = target["id"]
+    conversation.listing_offset = 1
+
+    payload = handle_unit_followup(settings, "أبي أزور", conversation)
+    assert payload is not None
+    assert "+966500000001" in payload.text
+    assert "زيارة" in payload.text or "معاينة" in payload.text
+
+
+def test_rent_returns_ceo_phone(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
+    conversation.listing_match_ids = state.match_ids[0]
+    conversation.listing_offset = 1
+
+    payload = handle_unit_followup(settings, "أبي أستأجر", conversation)
+    assert payload is not None
+    assert settings.ceo_phone in payload.text
 
 
 def test_more_info_ambiguous_asks_which(settings: Settings, conversation: Conversation):
-    reply, state = run_flow(settings, conversation, ["شقة في الملز بميزانية 50000"])
+    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
     conversation.listing_match_ids = ",".join(state.match_ids)
     conversation.listing_offset = state.offset
 
-    payload = handle_more_info(settings, "أبغى تفاصيل أكثر", conversation)
+    payload = handle_unit_followup(settings, "أبغى تفاصيل أكثر", conversation)
     assert payload is not None
     assert payload.escalated is False
     assert "أي وحدة" in payload.text

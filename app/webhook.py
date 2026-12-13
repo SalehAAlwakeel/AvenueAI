@@ -15,6 +15,7 @@ from app.whatsapp import (
     extract_incoming_messages,
     send_image_message,
     send_text_message,
+    send_video_message,
     verify_signature,
 )
 
@@ -26,27 +27,40 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
     wa_id = incoming["wa_id"]
     text = incoming["text"]
     wa_message_id = incoming.get("wa_message_id")
+    is_welcome = incoming.get("event") == "request_welcome"
 
-    if not text:
+    if not text and not is_welcome:
         return
 
     db = SessionLocal()
     try:
         conversation = get_or_create_conversation(db, wa_id, incoming.get("customer_name"))
-        saved = save_message(db, wa_id, "user", text, wa_message_id=wa_message_id)
+        # Welcome events have no user-typed body; still persist a marker for history/dedupe.
+        user_text = text if text else "السلام عليكم"
+        saved = save_message(db, wa_id, "user", user_text, wa_message_id=wa_message_id)
         if saved is None:
             db.commit()
             return
 
-        escalate = should_escalate(text, settings) or conversation.status == "human"
+        escalate = (not is_welcome) and (
+            should_escalate(user_text, settings) or conversation.status == "human"
+        )
         if escalate and conversation.status != "human":
             conversation.status = "human"
 
         history = get_recent_messages(db, wa_id, limit=20)
-        payload = generate_reply(settings, history[:-1], text, conversation, force_escalation=escalate)
+        payload = generate_reply(
+            settings, history[:-1], user_text, conversation, force_escalation=escalate
+        )
 
         save_message(db, wa_id, "assistant", payload.text)
         db.commit()
+
+        for video_url in getattr(payload, "video_urls", None) or []:
+            try:
+                await send_video_message(settings, wa_id, video_url)
+            except Exception:
+                logger.exception("Failed to send video %s to %s", video_url, wa_id)
 
         for image_url in payload.image_urls:
             try:

@@ -58,6 +58,7 @@ class QueryCriteria:
     unit_type: str | None = None
     budget: float | None = None
     bedrooms: int | None = None
+    area_sqm: float | None = None
     raw_text: str = ""
     signals: list[str] = field(default_factory=list)
 
@@ -74,8 +75,52 @@ class QueryCriteria:
             self.unit_type or "",
             str(int(self.budget)) if self.budget else "",
             str(self.bedrooms or ""),
+            str(int(self.area_sqm)) if self.area_sqm else "",
         ]
         return "|".join(parts)
+
+
+GREETING_PHRASES = {
+    "hi",
+    "hello",
+    "hey",
+    "hola",
+    "yo",
+    "مرحبا",
+    "مرحباً",
+    "مرحبا بك",
+    "اهلا",
+    "أهلا",
+    "اهلاً",
+    "أهلاً",
+    "هلا",
+    "هلو",
+    "السلام عليكم",
+    "السلام عليكم ورحمة الله",
+    "السلام عليكم ورحمة الله وبركاته",
+    "سلام عليكم",
+    "سلام",
+    "صباح الخير",
+    "مساء الخير",
+    "good morning",
+    "good evening",
+    "good afternoon",
+    "assalamu alaikum",
+    "assalamualaikum",
+}
+
+
+def is_greeting_message(text: str) -> bool:
+    """True for short stand-alone greetings that should restart the search funnel."""
+    cleaned = _normalize(text)
+    cleaned = cleaned.strip(" !.؟?،,")
+    if cleaned in GREETING_PHRASES:
+        return True
+    # Allow light punctuation / emoji-only extras around a greeting.
+    for phrase in GREETING_PHRASES:
+        if cleaned == phrase or cleaned.startswith(phrase + " ") and len(cleaned) <= len(phrase) + 12:
+            return True
+    return False
 
 
 def is_paging_request(text: str) -> bool:
@@ -137,21 +182,77 @@ def extract_criteria(text: str) -> QueryCriteria:
         criteria.budget = budget
         criteria.signals.append("budget")
 
-    bedroom_match = re.search(r"(\d+)\s*(?:bedroom|bed|br|غرف|غرفة|غرفه)", lowered)
-    if bedroom_match:
-        criteria.bedrooms = int(bedroom_match.group(1))
+    # Bare numbers are only accepted in the guided detail step (reply_layer),
+    # so a menu choice like "2" is not misread as "2 bedrooms".
+    bedrooms = extract_bedrooms(text, allow_bare=False)
+    if bedrooms is not None:
+        criteria.bedrooms = bedrooms
         criteria.signals.append("bedrooms")
-    else:
-        arabic_digit = re.search(r"[١٢٣٤٥](?:\s*(?:غرف|غرفة|bedroom))", text)
-        if arabic_digit:
-            mapping = {"١": 1, "٢": 2, "٣": 3, "٤": 4, "٥": 5}
-            criteria.bedrooms = mapping.get(arabic_digit.group(0)[0], int(arabic_digit.group(0)[0]))
-            criteria.signals.append("bedrooms")
+
+    area = extract_area_sqm(text, allow_bare=False)
+    if area is not None:
+        criteria.area_sqm = area
+        criteria.signals.append("area")
 
     if criteria.district_en:
         criteria.district_ar = district_ar_for_en(criteria.district_en)
 
     return criteria
+
+
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _to_western_digits(text: str) -> str:
+    return text.translate(_ARABIC_DIGITS)
+
+
+def extract_bedrooms(text: str, *, allow_bare: bool = True) -> int | None:
+    """Parse bedroom count from natural language or a bare small integer."""
+    western = _to_western_digits(text)
+    lowered = _normalize(western)
+
+    bedroom_match = re.search(r"(\d+)\s*(?:bedroom|bed|br|غرف|غرفة|غرفه|نوم)", lowered)
+    if bedroom_match:
+        value = int(bedroom_match.group(1))
+        return value if 1 <= value <= 10 else None
+
+    # Bare number replies during the bedrooms step (e.g. "3" / "٣").
+    if allow_bare:
+        bare = re.fullmatch(r"\s*(\d+)\s*", western)
+        if bare:
+            value = int(bare.group(1))
+            return value if 1 <= value <= 10 else None
+
+    return None
+
+
+def extract_area_sqm(text: str, *, allow_bare: bool = True) -> float | None:
+    """Parse requested area in sqm; ignores typical annual rent figures."""
+    western = _to_western_digits(text)
+    lowered = _normalize(western)
+
+    labeled = re.search(
+        r"(\d{2,4}(?:\.\d+)?)\s*(?:m2|m²|sqm|sq\.?\s*m|متر|م٢|م2|م\b)",
+        lowered,
+    )
+    if labeled:
+        value = float(labeled.group(1))
+        return value if 15 <= value <= 2000 else None
+
+    # Phrases like "مساحة 120" / "area 150".
+    phrased = re.search(r"(?:مساحة|area|size)\s*(\d{2,4})", lowered)
+    if phrased:
+        value = float(phrased.group(1))
+        return value if 15 <= value <= 2000 else None
+
+    if allow_bare:
+        bare = re.fullmatch(r"\s*(\d{2,4}(?:\.\d+)?)\s*", western)
+        if bare:
+            value = float(bare.group(1))
+            return value if 15 <= value <= 2000 else None
+
+    return None
 
 
 def extract_unserved_district(text: str) -> tuple[str | None, str | None]:
@@ -165,17 +266,38 @@ def extract_unserved_district(text: str) -> tuple[str | None, str | None]:
 
 MORE_INFO_KEYWORDS = [
     "more info", "more details", "more information", "tell me more", "know more",
-    "info about", "details about", "interested in",
+    "info about", "details about", "interested in", "any more info", "need more info",
     "تفاصيل", "تفاصيل اكثر", "تفاصيل أكثر", "معلومات اكثر", "معلومات أكثر",
+    "معلومات إضافية", "معلومات اضافية", "أبي معلومات", "أبغى معلومات",
     "أبغى أعرف", "ابغى اعرف", "أبي أعرف", "ابي اعرف", "مهتم في", "مهتم ب",
-    "اعرف اكثر", "أعرف أكثر", "زودني", "صور", "الصور", "photos", "pictures", "images",
+    "اعرف اكثر", "أعرف أكثر", "زودني", "صور", "الصور", "فيديو", "الفيديو",
+    "photos", "pictures", "images", "video", "videos",
+]
+
+AFFIRMATIVE_PHRASES = {
+    "yes", "y", "yeah", "yep", "ok", "okay", "sure", "please",
+    "نعم", "ايوه", "أيوه", "ايوا", "أيوا", "اي", "أي", "أجل", "اجل",
+    "تمام", "حاضر", "ودي", "نعم أبي", "نعم ابي",
+}
+
+VISIT_KEYWORDS = [
+    "visit", "viewing", "tour", "see the unit", "see it",
+    "معاينة", "زيارة", "ازور", "أزور", "اشوفها", "أشوفها", "ابي ازور", "أبي أزور",
+]
+
+RENT_INTENT_KEYWORDS = [
+    "want to rent", "i want to rent", "rent it", "rent this", "lease",
+    "أبي أستأجر", "ابي استاجر", "أبغى أستأجر", "ابغى استاجر", "استأجر", "استاجر",
+    "أبيها", "ابيها", "أبغاها", "ابغاها", "أأجر", "اجر", "تأجير",
 ]
 
 BUDGET_SKIP_KEYWORDS = [
     "any", "no budget", "open budget", "doesn't matter", "dont care", "don't care",
-    "flexible", "skip", "whatever",
+    "flexible", "skip", "whatever", "all",
     "مفتوح", "ما يهم", "مايهم", "ما عندي ميزانية", "اي شي", "أي شي", "مو مهم", "عادي",
+    "الكل", "كل الخيارات", "أي مساحة", "اي مساحة", "أي عدد", "اي عدد",
 ]
+
 
 _ORDINAL_MAP = {
     "first": 0, "1st": 0, "الأول": 0, "الاول": 0, "الأولى": 0, "الاولى": 0,
@@ -189,9 +311,43 @@ def is_more_info_request(text: str) -> bool:
     return any(k in lowered for k in MORE_INFO_KEYWORDS)
 
 
+def is_affirmative(text: str) -> bool:
+    cleaned = _normalize(text).strip(" !.؟?،,")
+    if cleaned in AFFIRMATIVE_PHRASES:
+        return True
+    # e.g. "نعم عن الأولى" / "yes the first one"
+    first = cleaned.split()[0] if cleaned.split() else ""
+    return first in AFFIRMATIVE_PHRASES
+
+
+def is_visit_request(text: str) -> bool:
+    lowered = _normalize(text)
+    return any(k in lowered for k in VISIT_KEYWORDS)
+
+
+def is_rent_intent(text: str) -> bool:
+    lowered = _normalize(text)
+    return any(k in lowered for k in RENT_INTENT_KEYWORDS)
+
+
+def is_unit_followup(text: str) -> bool:
+    """Customer is following up on already-shown units (info / visit / rent)."""
+    return (
+        is_more_info_request(text)
+        or is_affirmative(text)
+        or is_visit_request(text)
+        or is_rent_intent(text)
+    )
+
+
 def is_budget_skip(text: str) -> bool:
     lowered = _normalize(text)
     return any(k in lowered for k in BUDGET_SKIP_KEYWORDS)
+
+
+def is_detail_skip(text: str) -> bool:
+    """Customer skips bedrooms/area preference (same idea as open budget)."""
+    return is_budget_skip(text)
 
 
 def extract_property_selection(text: str, shown_rows: list[dict]) -> dict | None:

@@ -5,13 +5,14 @@ from dataclasses import dataclass
 from openai import OpenAI
 
 from app.config import Settings
-from app.i18n import detect_lang, lang_name
+from app.i18n import lang_name, resolve_lang
 from app.listings import get_served_districts, load_live_listings
 from app.models import Conversation, Message
 from app.query_classifier import (
     QueryCriteria,
     extract_criteria,
     extract_unserved_district,
+    is_greeting_message,
     is_listing_query,
     is_paging_request,
 )
@@ -88,11 +89,21 @@ def _criteria_from_analysis(data: dict, raw_text: str) -> QueryCriteria:
         if "bedrooms" not in criteria.signals:
             criteria.signals.append("bedrooms")
 
+    area_sqm = data.get("area_sqm")
+    if isinstance(area_sqm, (int, float)) and area_sqm > 0:
+        criteria.area_sqm = float(area_sqm)
+        if "area" not in criteria.signals:
+            criteria.signals.append("area")
+
     criteria.raw_text = raw_text
     return criteria
 
 
 def _rule_based_analysis(text: str, conversation: Conversation) -> MessageAnalysis:
+    # Greetings first so "hello" never gets treated as a mid-flow answer.
+    if is_greeting_message(text):
+        return MessageAnalysis(intent="greeting", use_listing_layer=True)
+
     if is_paging_request(text):
         return MessageAnalysis(intent="paging", use_listing_layer=True, is_paging=True)
 
@@ -108,10 +119,6 @@ def _rule_based_analysis(text: str, conversation: Conversation) -> MessageAnalys
 
     if conversation.awaiting_district and criteria.district_en:
         return MessageAnalysis(intent="district_pick", use_listing_layer=True, criteria=criteria)
-
-    lowered = text.lower().strip()
-    if lowered in {"hi", "hello", "مرحبا", "مرحباً", "السلام عليكم", "هلا", "هلو"}:
-        return MessageAnalysis(intent="greeting", use_listing_layer=False)
 
     return MessageAnalysis(intent="general", use_listing_layer=False)
 
@@ -138,10 +145,12 @@ Return JSON only with keys:
 - unit_type: null or apartment|office|showroom
 - city: null or Riyadh|Al Kharj
 - budget_sar: null or integer annual SAR
-- bedrooms: null or integer
+- bedrooms: null or integer (apartment bedroom count)
+- area_sqm: null or integer (requested office/showroom size in sqm)
 
 Rules:
 - If awaiting_district={awaiting} and user names a district, intent=district_pick and use_listing_layer=true.
+- Greeting / first contact (السلام عليكم, hi, hello): intent=greeting and use_listing_layer=true so the welcome funnel starts.
 - paging: "أرسل الباقي", "send more", etc.
 - handoff: human agent, viewing booking with frustration, negotiation, legal questions.
 - listing: anything about available units, areas, prices, types — even conversational Arabic.
@@ -197,7 +206,7 @@ def generate_conversational_reply(
     client = OpenAI(api_key=settings.openai_api_key)
     from app.prompts import build_system_prompt
 
-    lang = detect_lang(user_message)
+    lang = resolve_lang(user_message, conversation)
     inventory = build_inventory_context(settings)
     context_note = ""
     if conversation.awaiting_district:

@@ -1,21 +1,21 @@
 from app.config import Settings
-from app.i18n import detect_lang
+from app.i18n import resolve_lang
 from app.models import Conversation, Message
-from app.query_classifier import is_listing_query, is_more_info_request
+from app.query_classifier import is_greeting_message, is_listing_query, is_unit_followup
 from app.reply_layer import (
     ListingReplyState,
     ReplyPayload,
     generate_listing_reply,
-    handle_more_info,
+    handle_unit_followup,
     reset_flow,
 )
 from app.smart_router import analyze_message, generate_conversational_reply
 
 HANDOFF_KEYWORDS = [
-    "viewing", "visit", "معاينة", "زيارة",
     "negotiat", "discount", "تفاوض", "خصم",
     "complaint", "شكوى",
     "contract", "عقد", "vat", "ضريبة", "financing", "تمويل",
+    "speak to human", "talk to agent", "موظف", "بشري",
 ]
 
 _ESCALATION_MSG = {
@@ -23,7 +23,7 @@ _ESCALATION_MSG = {
     "en": "Thanks for your patience. One of our team members will reach out to you shortly on WhatsApp.\nDirect contact: {phone}",
 }
 
-FLOW_STAGES = {"type", "district", "budget"}
+FLOW_STAGES = {"type", "district", "detail"}
 
 
 def should_escalate(text: str, settings: Settings) -> bool:
@@ -33,8 +33,8 @@ def should_escalate(text: str, settings: Settings) -> bool:
     return any(keyword in lowered for keyword in HANDOFF_KEYWORDS)
 
 
-def _escalation_reply(settings: Settings, user_message: str) -> ReplyPayload:
-    lang = detect_lang(user_message)
+def _escalation_reply(settings: Settings, user_message: str, conversation: Conversation | None = None) -> ReplyPayload:
+    lang = resolve_lang(user_message, conversation)
     return ReplyPayload(
         text=_ESCALATION_MSG[lang].format(phone=settings.agent_phone),
         escalated=True,
@@ -62,11 +62,11 @@ def generate_reply(
     if force_escalation:
         apply_listing_state(conversation, None)
         reset_flow(conversation)
-        return _escalation_reply(settings, user_message)
+        return _escalation_reply(settings, user_message, conversation)
 
-    # "More info / photos on unit X" after we showed results → photos + agent handoff.
-    if conversation.listing_match_ids and is_more_info_request(user_message):
-        payload = handle_more_info(settings, user_message, conversation)
+    # After units are shown: yes/more info → video + contacts; visit → manager; rent → CEO.
+    if conversation.listing_match_ids and is_unit_followup(user_message):
+        payload = handle_unit_followup(settings, user_message, conversation)
         if payload is not None:
             return payload
 
@@ -76,9 +76,20 @@ def generate_reply(
         apply_listing_state(conversation, None)
         reset_flow(conversation)
         conversation.status = "human"
-        return _escalation_reply(settings, user_message)
+        return _escalation_reply(settings, user_message, conversation)
 
-    # Mid-flow replies (answering type/district/budget) always stay in the flow.
+    # Hello / السلام عليكم always restarts from unit type — never continue
+    # a previous district/area step mid-conversation.
+    is_greeting = analysis.intent == "greeting" or is_greeting_message(user_message)
+    if is_greeting:
+        apply_listing_state(conversation, None)
+        reset_flow(conversation)
+        conversation.status = "ai"
+        reply, state = generate_listing_reply(settings, user_message, conversation)
+        apply_listing_state(conversation, state)
+        return ReplyPayload(text=reply)
+
+    # Mid-flow replies (type / district / bedrooms-or-area) stay in the flow.
     in_flow = conversation.flow_stage in FLOW_STAGES
     use_listing = in_flow or analysis.use_listing_layer or is_listing_query(user_message)
     if use_listing:

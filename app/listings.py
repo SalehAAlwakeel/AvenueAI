@@ -5,7 +5,7 @@ import pandas as pd
 from app.config import Settings
 
 TYPE_KEYWORDS: dict[str, list[str]] = {
-    "apartment": ["apartment", "flat", "شقة", "شقه", "شقق", "استوديو"],
+    "apartment": ["apartment", "flat", "شقة", "شقه", "شقق", "استوديو", "سكن", "سكني", "سكنية"],
     "office": ["office", "مكتب", "مكاتب"],
     "showroom": ["showroom", "shop", "معرض", "معارض", "محل", "محلات", "تجاري"],
 }
@@ -121,6 +121,13 @@ def _score_listing(text: str, row: dict, criteria) -> int:
     if criteria.bedrooms and row.get("bedrooms") is not None:
         if int(row["bedrooms"]) == criteria.bedrooms:
             score += 4
+    area_target = getattr(criteria, "area_sqm", None)
+    if area_target and row.get("area_sqm") is not None:
+        diff = abs(float(row["area_sqm"]) - float(area_target))
+        if diff <= 20:
+            score += 4
+        elif diff <= 50:
+            score += 2
 
     for district, keys in DISTRICT_KEYWORDS.items():
         if district == row.get("district_en") and any(key in lowered or key in text for key in keys):
@@ -162,6 +169,14 @@ def filter_listings(listings: list[dict], criteria) -> list[dict]:
         if criteria.bedrooms is not None:
             if row.get("bedrooms") is None or int(row["bedrooms"]) != criteria.bedrooms:
                 continue
+        area_target = getattr(criteria, "area_sqm", None)
+        if area_target is not None:
+            if row.get("area_sqm") is None:
+                continue
+            row_area = float(row["area_sqm"])
+            # Soft match: within 25% or 40 sqm of the requested size.
+            if abs(row_area - area_target) > max(40.0, area_target * 0.25):
+                continue
         if criteria.budget is not None and get_effective_rent(row) > criteria.budget:
             continue
 
@@ -171,6 +186,12 @@ def filter_listings(listings: list[dict], criteria) -> list[dict]:
 
 
 def sort_listings(listings: list[dict], criteria, text: str) -> list[dict]:
+    area_target = getattr(criteria, "area_sqm", None)
+    if area_target is not None:
+        return sorted(
+            listings,
+            key=lambda row: abs(float(row.get("area_sqm") or 0) - area_target),
+        )
     if criteria.budget is not None:
         return sorted(listings, key=get_effective_rent)
     return sorted(listings, key=lambda row: _score_listing(text, row, criteria), reverse=True)

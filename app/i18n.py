@@ -55,6 +55,27 @@ def detect_lang(text: str) -> str:
     return "ar"
 
 
+def is_lang_ambiguous(text: str) -> bool:
+    """True when the message has no clear Arabic/Latin script (numbers, yes/ok, emoji)."""
+    if not text or not text.strip():
+        return True
+    return not _ARABIC_RE.search(text) and not _LATIN_RE.search(text)
+
+
+def resolve_lang(text: str, conversation=None, *, default: str = "ar") -> str:
+    """Prefer sticky conversation language for ambiguous messages (e.g. '200', 'yes')."""
+    detected = detect_lang(text)
+    pref = getattr(conversation, "pref_lang", None) if conversation is not None else None
+    if is_lang_ambiguous(text) and pref in {"ar", "en"}:
+        return pref
+    # Clear script signal — update sticky preference when a conversation is provided.
+    if conversation is not None and not is_lang_ambiguous(text):
+        conversation.pref_lang = detected
+    if not is_lang_ambiguous(text):
+        return detected
+    return pref if pref in {"ar", "en"} else default
+
+
 def lang_name(lang: str) -> str:
     return "English" if lang == "en" else "Arabic"
 

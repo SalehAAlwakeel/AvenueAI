@@ -42,6 +42,12 @@ def _migrate_conversation_columns() -> None:
         statements.append("ALTER TABLE conversations ADD COLUMN pref_district_en VARCHAR(64)")
     if "pref_budget" not in existing:
         statements.append("ALTER TABLE conversations ADD COLUMN pref_budget FLOAT")
+    if "pref_bedrooms" not in existing:
+        statements.append("ALTER TABLE conversations ADD COLUMN pref_bedrooms FLOAT")
+    if "pref_area_sqm" not in existing:
+        statements.append("ALTER TABLE conversations ADD COLUMN pref_area_sqm FLOAT")
+    if "pref_lang" not in existing:
+        statements.append("ALTER TABLE conversations ADD COLUMN pref_lang VARCHAR(8)")
 
     if not statements:
         return

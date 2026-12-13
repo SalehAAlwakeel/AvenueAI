@@ -19,11 +19,17 @@ class Conversation(Base):
     listing_offset: Mapped[int] = mapped_column(default=0)
     awaiting_district: Mapped[bool] = mapped_column(default=False)
     # Guided search flow: which slot we are currently asking for
-    # (type | district | budget | shown) or NULL when no flow is active.
+    # (type | district | detail | shown) or NULL when no flow is active.
     flow_stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
     pref_unit_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     pref_district_en: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    pref_budget: Mapped[float | None] = mapped_column(nullable=True)
+    pref_budget: Mapped[float | None] = mapped_column(nullable=True)  # legacy; unused by new flow
+    # detail slot: bedrooms for apartments, area_sqm for offices/showrooms.
+    # 0.0 means the customer said "any / مفتوح".
+    pref_bedrooms: Mapped[float | None] = mapped_column(nullable=True)
+    pref_area_sqm: Mapped[float | None] = mapped_column(nullable=True)
+    # Sticky reply language: "ar" | "en". Neutral replies (numbers, yes/ok) keep this.
+    pref_lang: Mapped[str | None] = mapped_column(String(8), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

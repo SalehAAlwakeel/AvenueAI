@@ -6,9 +6,9 @@ import pandas as pd
 from app.districts import SERVED_DISTRICT_AR
 from app.i18n import (
     TYPE_AR_TO_EN,
-    detect_lang,
     fit_out_en,
     floor_label_en,
+    resolve_lang,
     unit_label_en,
 )
 from app.listings import (
@@ -19,57 +19,61 @@ from app.listings import (
     get_effective_rent,
     get_served_districts,
     load_live_listings,
-    sort_listings,
 )
 from app.models import Conversation
 from app.query_classifier import (
     QueryCriteria,
+    extract_area_sqm,
+    extract_bedrooms,
     extract_criteria,
     extract_property_selection,
     extract_unserved_district,
-    is_budget_skip,
+    is_affirmative,
+    is_detail_skip,
     is_more_info_request,
     is_paging_request,
+    is_rent_intent,
+    is_visit_request,
 )
 
 # Business rule (README sheet): maximum 3 listings per reply.
 PAGE_SIZE = 3
 
-# Sentinel stored in Conversation.pref_budget meaning "customer said any budget".
-BUDGET_ANY = 0.0
+# Sentinel meaning "customer said any / مفتوح" for bedrooms or area.
+DETAIL_ANY = 0.0
 
 _MESSAGES: dict[str, dict[str, str]] = {
     "no_more_units": {
-        "ar": "ما عندي وحدات إضافية في هالبحث. تحب نحجز لك موعد معاينة؟",
-        "en": "I don't have any more units for this search. Would you like to book a viewing?",
+        "ar": "ما عندي وحدات إضافية في هذا البحث. هل تحتاج أي معلومات إضافية؟",
+        "en": "I don't have any more units for this search. Do you need any more info?",
     },
     "unserved_no_alt": {
         "ar": (
-            "عذراً، ما عندنا حالياً عقارات متاحة في حي {district}. "
-            "لو تحب، أرسل لي نوع الوحدة أو ميزانيتك عشان أرشّح لك البدائل."
+            "عذراً، لا تتوفر لدينا حالياً عقارات في حي {district}. "
+            "إذا رغبت، أرسل لي نوع الوحدة أو الحي المفضل لأقترح عليك بدائل مناسبة."
         ),
         "en": (
             "Sorry, we don't currently have properties available in {district} district. "
-            "If you'd like, send me the unit type or your budget and I'll suggest alternatives."
+            "If you'd like, send me the unit type or preferred area and I'll suggest alternatives."
         ),
     },
     "unserved_with_alt": {
-        "ar": "عذراً، ما عندنا حالياً عقارات متاحة في حي {district}.\n\nأقرب الوحدات المتوفرة لدينا:",
+        "ar": "عذراً، لا تتوفر لدينا حالياً عقارات في حي {district}.\n\nأقرب الوحدات المتوفرة لدينا:",
         "en": (
             "Sorry, we don't currently have properties available in {district} district.\n\n"
             "Here are the closest available units:"
         ),
     },
     "same_district_no_exact": {
-        "ar": "ما عندي طلبك بالضبط في حي {district}، لكن هذا المتوفر في نفس الحي:",
+        "ar": "لم أجد طلبك بالضبط في حي {district}، لكن هذا المتوفر في نفس الحي:",
         "en": "I don't have your exact request in {district} district, but here's what's available in the same district:",
     },
     "no_match_ask_district": {
-        "ar": "حالياً ما عندي وحدة مطابقة لطلبك. أرسل لي الحي المفضل عشان أرسل لك المتاح فيه.",
+        "ar": "حالياً لا تتوفر وحدة مطابقة لطلبك. أرسل لي الحي المفضل لأعرض عليك المتاح فيه.",
         "en": "I don't currently have a unit matching your request. Send me your preferred district and I'll share what's available there.",
     },
     "alternatives_label": {
-        "ar": "ما عندي {query}، لكن أقرب المتوفر:",
+        "ar": "لم أجد {query}، لكن أقرب المتوفر:",
         "en": "I don't have {query}, but here's the closest match:",
     },
     "district_intro": {
@@ -78,61 +82,131 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "ask_type": {
         "ar": (
-            "أهلاً بك في بيت المنهاج 🏢\n\n"
-            "عشان أرشّح لك أنسب وحدة، أي نوع تبحث عنه؟\n"
-            "1️⃣ شقة سكنية 🏠\n2️⃣ مكتب 🏢\n3️⃣ معرض/محل تجاري 🏬"
+            "السلام عليكم ورحمة الله وبركاته.\n\n"
+            "هل تبحث عن سكن، معارض أو مكاتب؟\n"
+            "1️⃣ سكن (شقة) 🏠\n"
+            "2️⃣ معارض 🏬\n"
+            "3️⃣ مكاتب 🏢"
         ),
         "en": (
-            "Welcome to Bait Al-Minhaj 🏢\n\n"
-            "To find the best unit for you, what type are you looking for?\n"
-            "1️⃣ Apartment 🏠\n2️⃣ Office 🏢\n3️⃣ Showroom/Shop 🏬"
+            "Assalamu alaikum.\n\n"
+            "Are you looking for housing, showrooms, or offices?\n"
+            "1️⃣ Housing (apartment) 🏠\n"
+            "2️⃣ Showrooms 🏬\n"
+            "3️⃣ Offices 🏢"
         ),
     },
     "ask_type_again": {
-        "ar": "ممكن توضح نوع الوحدة؟ شقة 🏠 · مكتب 🏢 · معرض 🏬",
-        "en": "Could you clarify the unit type? Apartment 🏠 · Office 🏢 · Showroom 🏬",
+        "ar": "ممكن توضح نوع الوحدة؟ سكن 🏠 · معارض 🏬 · مكاتب 🏢",
+        "en": "Could you clarify the unit type? Housing 🏠 · Showrooms 🏬 · Offices 🏢",
     },
     "ask_district": {
-        "ar": "ممتاز! هذي الأحياء اللي فيها {type_label} متاحة:\n\n{districts}\n\nأي حي يناسبك؟",
-        "en": "Great! These districts have available {type_label}s:\n\n{districts}\n\nWhich district suits you?",
+        "ar": (
+            "تمام. في أي حي أو مدينة تبحث عن {type_label}؟\n\n"
+            "{districts}\n\n"
+            "أرسل اسم الحي أو المدينة."
+        ),
+        "en": (
+            "Great. Which neighborhood or city are you looking in for {type_label}?\n\n"
+            "{districts}\n\n"
+            "Please send the district or city name."
+        ),
     },
     "ask_district_again": {
-        "ar": "ما قدرت أحدد الحي. اختر من الأحياء المتاحة:\n\n{districts}",
-        "en": "I couldn't identify the district. Please pick one of the available districts:\n\n{districts}",
+        "ar": "لم أستطع تحديد الحي. اختر من الأحياء أو المدن المتاحة:\n\n{districts}",
+        "en": "I couldn't identify the area. Please pick one of the available districts or cities:\n\n{districts}",
     },
-    "ask_budget": {
-        "ar": "وكم ميزانيتك السنوية تقريباً بالريال؟ (أو قل «مفتوح» وأعرض لك كل الخيارات)",
-        "en": "And what's your approximate annual budget in SAR? (or say \"any\" and I'll show all options)",
+    "ask_bedrooms": {
+        "ar": "كم عدد غرف النوم التي تفضلها؟ (مثلاً: 2 — أو قل «مفتوح» لعرض كل الخيارات)",
+        "en": "How many bedrooms do you prefer? (e.g. 2 — or say \"any\" to see all options)",
+    },
+    "ask_bedrooms_again": {
+        "ar": "فضلاً أرسل عدد غرف النوم برقم واضح (مثل: 1 أو 2 أو 3)، أو قل «مفتوح».",
+        "en": "Please send a clear bedroom count (e.g. 1, 2, or 3), or say \"any\".",
+    },
+    "ask_area": {
+        "ar": "ما المساحة التقريبية التي تحتاجها بالمتر المربع؟ (مثلاً: 100 — أو قل «مفتوح» لعرض الكل)",
+        "en": "What approximate area do you need in square meters? (e.g. 100 — or say \"any\" to see all)",
+    },
+    "ask_area_again": {
+        "ar": "فضلاً أرسل المساحة بالمتر المربع برقم واضح (مثل: 120)، أو قل «مفتوح».",
+        "en": "Please send the area in square meters as a clear number (e.g. 120), or say \"any\".",
     },
     "best_matches_intro": {
-        "ar": "هذي أفضل الخيارات المناسبة لطلبك ({summary}):",
+        "ar": "هذه أفضل الخيارات المناسبة لطلبك ({summary}):",
         "en": "Here are the best matches for your needs ({summary}):",
     },
     "which_property": {
         "ar": "أي وحدة تقصد؟ أرسل رقمها (1، 2 أو 3) أو رقم الوحدة نفسها.",
         "en": "Which unit do you mean? Send its number (1, 2 or 3) or the unit number itself.",
     },
-    "more_info_escalation": {
+    "more_info_with_video": {
         "ar": (
-            "تم تسجيل اهتمامك بـ:\n{unit}\n\n"
-            "وكيلنا بيتواصل معك قريباً بكل التفاصيل والصور 📸\n"
-            "للتواصل المباشر: {phone}"
+            "تفضل — هذه معلومات إضافية عن الوحدة:\n{unit}\n\n"
+            "إذا رغبت بزيارة الوحدة، تواصل مع مدير المبنى:\n{manager_phone}\n\n"
+            "وإذا رغبت بالاستئجار، تواصل مع الإدارة:\n{ceo_phone}"
         ),
         "en": (
-            "Noted your interest in:\n{unit}\n\n"
-            "Our agent will contact you shortly with full details and photos 📸\n"
-            "Direct contact: {phone}"
+            "Here is more info about the unit:\n{unit}\n\n"
+            "To visit the unit, contact the building manager:\n{manager_phone}\n\n"
+            "To rent it, contact management:\n{ceo_phone}"
         ),
+    },
+    "more_info_no_video": {
+        "ar": (
+            "تفضل — هذه معلومات إضافية عن الوحدة:\n{unit}\n\n"
+            "الفيديو غير متوفر حالياً لهذه الوحدة.\n\n"
+            "إذا رغبت بزيارة الوحدة، تواصل مع مدير المبنى:\n{manager_phone}\n\n"
+            "وإذا رغبت بالاستئجار، تواصل مع الإدارة:\n{ceo_phone}"
+        ),
+        "en": (
+            "Here is more info about the unit:\n{unit}\n\n"
+            "A video is not available for this unit yet.\n\n"
+            "To visit the unit, contact the building manager:\n{manager_phone}\n\n"
+            "To rent it, contact management:\n{ceo_phone}"
+        ),
+    },
+    "visit_contact": {
+        "ar": (
+            "للزيارة والمعاينة، تفضل بالتواصل مع مدير المبنى:\n{manager_phone}\n\n"
+            "الوحدة:\n{unit}"
+        ),
+        "en": (
+            "For a visit, please contact the building manager:\n{manager_phone}\n\n"
+            "Unit:\n{unit}"
+        ),
+    },
+    "rent_contact": {
+        "ar": (
+            "للاستئجار، تفضل بالتواصل مع الإدارة:\n{ceo_phone}\n\n"
+            "الوحدة:\n{unit}"
+        ),
+        "en": (
+            "To proceed with renting, please contact management:\n{ceo_phone}\n\n"
+            "Unit:\n{unit}"
+        ),
+    },
+    "manager_missing": {
+        "ar": "رقم مدير المبنى غير متوفر حالياً. للتواصل مع الإدارة: {ceo_phone}",
+        "en": "Building manager number is not available yet. Contact management: {ceo_phone}",
     },
 }
 
 _TYPE_LABEL = {
-    "apartment": {"ar": "شقق", "en": "apartment"},
-    "office": {"ar": "مكاتب", "en": "office"},
-    "showroom": {"ar": "معارض", "en": "showroom"},
+    "apartment": {"ar": "سكن", "en": "housing"},
+    "office": {"ar": "مكاتب", "en": "offices"},
+    "showroom": {"ar": "معارض", "en": "showrooms"},
 }
 
-_TYPE_CHOICE_MAP = {"1": "apartment", "١": "apartment", "2": "office", "٢": "office", "3": "showroom", "٣": "showroom"}
+# Menu order matches the welcome wording: سكن → معارض → مكاتب
+_TYPE_CHOICE_MAP = {
+    "1": "apartment",
+    "١": "apartment",
+    "2": "showroom",
+    "٢": "showroom",
+    "3": "office",
+    "٣": "office",
+}
 
 
 def _msg(key: str, lang: str, **kwargs) -> str:
@@ -152,11 +226,14 @@ class ListingReplyState:
 class ReplyPayload:
     text: str
     image_urls: list[str] = None  # type: ignore[assignment]
+    video_urls: list[str] = None  # type: ignore[assignment]
     escalated: bool = False
 
     def __post_init__(self):
         if self.image_urls is None:
             self.image_urls = []
+        if self.video_urls is None:
+            self.video_urls = []
 
 
 def _fmt_price(amount: float) -> str:
@@ -362,19 +439,25 @@ def build_ask_district_prompt(listings: list[dict], criteria=None, lang: str = "
         lines.extend(format_district_summary(bucket) for bucket in kharj)
         lines.append("")
 
-    lines.append("أي حي تفضل؟ أرسل اسم الحي عشان أرسل لك الوحدات المتاحة فيه.")
+    lines.append("أي حي تفضل؟ أرسل اسم الحي لأعرض عليك الوحدات المتاحة فيه.")
     return "\n".join(lines).strip()
 
 
 def _closing_line(remaining: int, lang: str = "ar") -> str:
     if lang == "en":
         if remaining > 0:
-            return f"I have {remaining} more matching units. Want me to send them, or shall we book a viewing?"
-        return "Would you like to book a viewing for one of these?"
+            return (
+                f"I have {remaining} more matching units. "
+                "Want me to send them, or do you need any more info?"
+            )
+        return "Do you need any more info?"
 
     if remaining > 0:
-        return f"عندي {remaining} وحدة ثانية مطابقة. تحب أرسلها، ولا نحجز لك موعد معاينة؟"
-    return "تحب نحجز لك موعد معاينة لوحدة من هذي؟"
+        return (
+            f"لديّ {remaining} وحدة أخرى مطابقة. "
+            "هل تحب أن أرسلها، أم تحتاج أي معلومات إضافية؟"
+        )
+    return "هل تحتاج أي معلومات إضافية؟"
 
 
 def _ids_to_rows(listings: list[dict], ids: list[str]) -> list[dict]:
@@ -422,6 +505,8 @@ def reset_flow(conversation: Conversation) -> None:
     conversation.pref_unit_type = None
     conversation.pref_district_en = None
     conversation.pref_budget = None
+    conversation.pref_bedrooms = None
+    conversation.pref_area_sqm = None
 
 
 def build_ask_district_for_type(listings: list[dict], unit_type: str, lang: str) -> str:
@@ -452,68 +537,163 @@ def _districts_with_type(listings: list[dict], unit_type: str) -> set[str]:
     return {row["district_en"] for row in listings if row.get("type") == unit_type and row.get("district_en")}
 
 
+def _detail_ready(conversation: Conversation) -> bool:
+    unit_type = conversation.pref_unit_type
+    if unit_type == "apartment":
+        return conversation.pref_bedrooms is not None
+    if unit_type in {"office", "showroom"}:
+        return conversation.pref_area_sqm is not None
+    return True
+
+
 def _slot_summary(conversation: Conversation, lang: str) -> str:
-    type_label = _TYPE_LABEL.get(conversation.pref_unit_type or "", {}).get(lang, conversation.pref_unit_type or "")
+    type_label = _TYPE_LABEL.get(conversation.pref_unit_type or "", {}).get(
+        lang, conversation.pref_unit_type or ""
+    )
     district = _district_label(
         conversation.pref_district_en,
         district_ar_for_en(conversation.pref_district_en),
         lang,
     )
-    budget = conversation.pref_budget
     if lang == "en":
         parts = [type_label, district]
-        if budget and budget > 0:
-            parts.append(f"up to SAR {_fmt_price(budget)}")
+        if conversation.pref_unit_type == "apartment":
+            beds = conversation.pref_bedrooms
+            if beds and beds > 0:
+                parts.append(f"{int(beds)} BR")
+        else:
+            area = conversation.pref_area_sqm
+            if area and area > 0:
+                parts.append(f"~{int(area)} sqm")
         return " · ".join(p for p in parts if p)
-    parts = [type_label, f"حي {district}" if district else ""]
-    if budget and budget > 0:
-        parts.append(f"بميزانية {_fmt_price(budget)} ريال")
+
+    parts = [type_label]
+    if district:
+        parts.append(
+            "مدينة الخرج"
+            if conversation.pref_district_en == "Al Kharj (city)"
+            else f"حي {district}"
+        )
+    if conversation.pref_unit_type == "apartment":
+        beds = conversation.pref_bedrooms
+        if beds and beds > 0:
+            parts.append(f"{int(beds)} غرف نوم")
+    else:
+        area = conversation.pref_area_sqm
+        if area and area > 0:
+            parts.append(f"حوالي {int(area)} م²")
     return " · ".join(p for p in parts if p)
 
 
-def _sort_by_budget_fit(rows: list[dict], budget: float | None) -> list[dict]:
-    if budget and budget > 0:
-        return sorted(rows, key=lambda row: abs(get_effective_rent(row) - budget))
+def _sort_matches(rows: list[dict], search: QueryCriteria) -> list[dict]:
+    if search.area_sqm is not None:
+        return sorted(rows, key=lambda row: abs(float(row.get("area_sqm") or 0) - search.area_sqm))
+    if search.budget is not None and search.budget > 0:
+        return sorted(rows, key=lambda row: abs(get_effective_rent(row) - search.budget))
     return sorted(rows, key=get_effective_rent)
 
 
-def handle_more_info(settings, text: str, conversation: Conversation) -> ReplyPayload | None:
-    """Customer wants details/photos on a shown unit → photos (if any) + agent handoff."""
-    if not conversation.listing_match_ids:
-        return None
+def _split_urls(raw) -> list[str]:
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if not text or text.lower() == "nan":
+        return []
+    return [u.strip() for u in re.split(r"[,\s]+", text) if u.strip().startswith("http")]
 
-    lang = detect_lang(text)
-    listings = load_live_listings(settings)
-    ids = conversation.listing_match_ids.split(",")
+
+def _manager_phone(row: dict, settings) -> str | None:
+    for key in ("building_manager_phone", "manager_phone", "agent_phone"):
+        value = row.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text and text.lower() != "nan":
+            if not text.startswith("+") and text.isdigit():
+                return f"+{text}"
+            return text
+    return None
+
+
+def _resolve_shown_unit(text: str, conversation: Conversation, listings: list[dict]) -> dict | None:
+    ids = conversation.listing_match_ids.split(",") if conversation.listing_match_ids else []
     rows = _ids_to_rows(listings, ids)
     offset = conversation.listing_offset or 0
     last_page = rows[max(0, offset - PAGE_SIZE) : offset] or rows[:PAGE_SIZE]
     shown_so_far = rows[:offset] or rows[:PAGE_SIZE]
+    return extract_property_selection(text, last_page) or extract_property_selection(text, shown_so_far)
 
-    # Ordinals ("the first one") refer to the latest page; explicit unit
-    # numbers may refer to any unit already shown in this search.
-    row = extract_property_selection(text, last_page) or extract_property_selection(text, shown_so_far)
+
+def handle_more_info(settings, text: str, conversation: Conversation) -> ReplyPayload | None:
+    """Backward-compatible alias for unit follow-up after listings were shown."""
+    return handle_unit_followup(settings, text, conversation)
+
+
+def handle_unit_followup(settings, text: str, conversation: Conversation) -> ReplyPayload | None:
+    """After units are shown: more info (video + contacts), visit → manager, rent → CEO."""
+    if not conversation.listing_match_ids:
+        return None
+    if not (
+        is_more_info_request(text)
+        or is_affirmative(text)
+        or is_visit_request(text)
+        or is_rent_intent(text)
+    ):
+        return None
+
+    lang = resolve_lang(text, conversation)
+    listings = load_live_listings(settings)
+    row = _resolve_shown_unit(text, conversation, listings)
     if row is None:
         return ReplyPayload(text=_msg("which_property", lang))
 
-    image_urls: list[str] = []
-    raw_urls = row.get("image_urls")
-    if raw_urls and str(raw_urls).strip() and str(raw_urls).lower() != "nan":
-        image_urls = [u.strip() for u in re.split(r"[,\s]+", str(raw_urls)) if u.strip().startswith("http")]
+    # Keep focus on the chosen unit for later visit/rent replies.
+    conversation.listing_match_ids = str(row["id"])
+    conversation.listing_offset = 1
+    conversation.flow_stage = "shown"
 
     unit_summary = format_unit_card(row, lang)
-    conversation.status = "human"
-    reset_flow(conversation)
+    ceo_phone = getattr(settings, "ceo_phone", None) or settings.agent_phone
+    manager_phone = _manager_phone(row, settings) or _msg("manager_missing", lang, ceo_phone=ceo_phone)
+
+    if is_visit_request(text) and not (is_more_info_request(text) or is_affirmative(text)):
+        return ReplyPayload(
+            text=_msg("visit_contact", lang, unit=unit_summary, manager_phone=manager_phone)
+        )
+
+    if is_rent_intent(text) and not (is_more_info_request(text) or is_affirmative(text)):
+        return ReplyPayload(
+            text=_msg("rent_contact", lang, unit=unit_summary, ceo_phone=ceo_phone)
+        )
+
+    video_urls = _split_urls(row.get("video_urls"))
+    image_urls = _split_urls(row.get("image_urls")) if not video_urls else []
+    key = "more_info_with_video" if video_urls else "more_info_no_video"
     return ReplyPayload(
-        text=_msg("more_info_escalation", lang, unit=unit_summary, phone=settings.agent_phone),
+        text=_msg(
+            key,
+            lang,
+            unit=unit_summary,
+            manager_phone=manager_phone,
+            ceo_phone=ceo_phone,
+        ),
+        video_urls=video_urls,
         image_urls=image_urls,
-        escalated=True,
     )
 
 
 def _merge_criteria(criteria: QueryCriteria, override: QueryCriteria | None) -> QueryCriteria:
     if override:
-        for field in ("district_en", "district_ar", "city", "building_en", "unit_type", "budget", "bedrooms"):
+        for field in (
+            "district_en",
+            "district_ar",
+            "city",
+            "building_en",
+            "unit_type",
+            "budget",
+            "bedrooms",
+            "area_sqm",
+        ):
             override_value = getattr(override, field)
             if override_value is not None:
                 setattr(criteria, field, override_value)
@@ -525,6 +705,12 @@ def _merge_criteria(criteria: QueryCriteria, override: QueryCriteria | None) -> 
     return criteria
 
 
+def _ask_detail_prompt(unit_type: str, lang: str, *, again: bool) -> str:
+    if unit_type == "apartment":
+        return _msg("ask_bedrooms_again" if again else "ask_bedrooms", lang)
+    return _msg("ask_area_again" if again else "ask_area", lang)
+
+
 def generate_listing_reply(
     settings,
     text: str,
@@ -532,7 +718,7 @@ def generate_listing_reply(
     criteria_override: QueryCriteria | None = None,
 ) -> tuple[str, ListingReplyState | None]:
     listings = load_live_listings(settings)
-    lang = detect_lang(text)
+    lang = resolve_lang(text, conversation)
     stage = conversation.flow_stage
 
     if is_paging_request(text) and conversation.listing_match_ids:
@@ -553,11 +739,36 @@ def generate_listing_reply(
             criteria.unit_type = choice
             criteria.signals.append("type")
 
+    # During the detail step, prefer bare-number parsing for bedrooms/area.
+    if stage == "detail" and conversation.pref_unit_type == "apartment" and criteria.bedrooms is None:
+        beds = extract_bedrooms(text)
+        if beds is not None:
+            criteria.bedrooms = beds
+            criteria.signals.append("bedrooms")
+    if (
+        stage == "detail"
+        and conversation.pref_unit_type in {"office", "showroom"}
+        and criteria.area_sqm is None
+    ):
+        area = extract_area_sqm(text)
+        if area is not None:
+            criteria.area_sqm = area
+            criteria.signals.append("area")
+
     # Unserved district named at any point → apologise + closest alternatives.
     unserved_key, unserved_ar = extract_unserved_district(text)
     if unserved_key:
         criteria.unit_type = criteria.unit_type or conversation.pref_unit_type
-        criteria.budget = criteria.budget or (conversation.pref_budget or None)
+        criteria.bedrooms = criteria.bedrooms or (
+            int(conversation.pref_bedrooms)
+            if conversation.pref_bedrooms and conversation.pref_bedrooms > 0
+            else None
+        )
+        criteria.area_sqm = criteria.area_sqm or (
+            conversation.pref_area_sqm
+            if conversation.pref_area_sqm and conversation.pref_area_sqm > 0
+            else None
+        )
         closest = find_closest_to_district(listings, unserved_key, criteria)
         unserved_label = unserved_key if lang == "en" else unserved_ar
         if not closest:
@@ -570,19 +781,36 @@ def generate_listing_reply(
     # Update stored slots with anything this message (or the router) provided.
     if criteria.unit_type:
         conversation.pref_unit_type = criteria.unit_type
-        if conversation.pref_district_en and conversation.pref_district_en not in _districts_with_type(
-            listings, criteria.unit_type
-        ) and not criteria.district_en:
-            # District from a previous search doesn't offer the new type — re-ask.
+        if (
+            conversation.pref_district_en
+            and conversation.pref_district_en not in _districts_with_type(listings, criteria.unit_type)
+            and not criteria.district_en
+        ):
             conversation.pref_district_en = None
+            conversation.pref_bedrooms = None
+            conversation.pref_area_sqm = None
     if criteria.district_en:
         conversation.pref_district_en = criteria.district_en
+
+    if criteria.bedrooms is not None:
+        conversation.pref_bedrooms = float(criteria.bedrooms)
+    elif stage == "detail" and conversation.pref_unit_type == "apartment" and is_detail_skip(text):
+        conversation.pref_bedrooms = DETAIL_ANY
+
+    if criteria.area_sqm is not None:
+        conversation.pref_area_sqm = float(criteria.area_sqm)
+    elif (
+        stage == "detail"
+        and conversation.pref_unit_type in {"office", "showroom"}
+        and is_detail_skip(text)
+    ):
+        conversation.pref_area_sqm = DETAIL_ANY
+
+    # Optional budget if the customer volunteers it (we no longer ask for it).
     if criteria.budget:
         conversation.pref_budget = criteria.budget
-    elif stage == "budget" and is_budget_skip(text):
-        conversation.pref_budget = BUDGET_ANY
 
-    # Ask for the next missing slot: type → district → budget.
+    # Ask for the next missing slot: type → district/city → bedrooms or area.
     if not conversation.pref_unit_type:
         already_asked = stage == "type"
         conversation.flow_stage = "type"
@@ -601,23 +829,36 @@ def generate_listing_reply(
         return prompt, ListingReplyState([], 0, "awaiting", awaiting_district=True)
 
     conversation.awaiting_district = False
-    if conversation.pref_budget is None:
-        conversation.flow_stage = "budget"
-        return _msg("ask_budget", lang), ListingReplyState([], 0, "awaiting", awaiting_district=False)
+    if not _detail_ready(conversation):
+        already_asked = stage == "detail"
+        conversation.flow_stage = "detail"
+        return (
+            _ask_detail_prompt(conversation.pref_unit_type, lang, again=already_asked),
+            ListingReplyState([], 0, "awaiting", awaiting_district=False),
+        )
 
     # All slots known → best matches.
     conversation.flow_stage = "shown"
+    bedrooms = None
+    if conversation.pref_bedrooms and conversation.pref_bedrooms > 0:
+        bedrooms = int(conversation.pref_bedrooms)
+    area_sqm = None
+    if conversation.pref_area_sqm and conversation.pref_area_sqm > 0:
+        area_sqm = float(conversation.pref_area_sqm)
+    budget = conversation.pref_budget if conversation.pref_budget and conversation.pref_budget > 0 else None
+
     search = QueryCriteria(
         district_en=conversation.pref_district_en,
         district_ar=district_ar_for_en(conversation.pref_district_en),
         unit_type=conversation.pref_unit_type,
-        budget=conversation.pref_budget if conversation.pref_budget else None,
-        bedrooms=criteria.bedrooms,
+        budget=budget,
+        bedrooms=bedrooms,
+        area_sqm=area_sqm,
         raw_text=text,
         signals=["district", "type"],
     )
 
-    matches = _sort_by_budget_fit(filter_listings(listings, search), search.budget)
+    matches = _sort_matches(filter_listings(listings, search), search)
 
     if matches:
         intro = _msg("best_matches_intro", lang, summary=_slot_summary(conversation, lang))
@@ -626,16 +867,22 @@ def generate_listing_reply(
         state.query_key = search.query_key
         return reply, state
 
-    # Nothing matches exactly → same district, other types/budgets first.
+    # Nothing matches exactly → same district, same type, relaxed size first.
     district_label = _district_label(search.district_en, search.district_ar, lang)
-    in_district = [row for row in listings if row.get("district_en") == search.district_en]
+    in_district = [
+        row
+        for row in listings
+        if row.get("district_en") == search.district_en
+        and (not search.unit_type or row.get("type") == search.unit_type)
+    ]
     if in_district:
         label = _msg("same_district_no_exact", lang, district=district_label)
-        district_units = _sort_by_budget_fit(
-            [row for row in in_district if not search.budget or get_effective_rent(row) <= search.budget],
-            search.budget,
-        ) or _sort_by_budget_fit(in_district, search.budget)
-        reply, state = build_cards_reply(district_units, offset=0, alternatives_label=label, lang=lang)
+        reply, state = build_cards_reply(
+            _sort_matches(in_district, search),
+            offset=0,
+            alternatives_label=label,
+            lang=lang,
+        )
         state.query_key = search.query_key
         return reply, state
 
