@@ -39,6 +39,20 @@ class Settings(BaseSettings):
         "موظف,بشري,مدير,اتصل,تواصل مع موظف"
     )
 
+    # --- CRM / shared-brain settings ---------------------------------------
+    crm_username: str = "admin"
+    crm_password: str = ""  # CRM dashboard is disabled until this is set
+    # Website origins allowed to call /api/chat (comma-separated)
+    allowed_origins: str = "https://bait-alminhaj.netlify.app"
+    # Shared secret for ElevenLabs tool calls (sent as X-Api-Key or Bearer token)
+    voice_api_key: str = ""
+    # ElevenLabs post-call webhook secret (optional but recommended)
+    elevenlabs_webhook_secret: str = ""
+
+    @property
+    def allowed_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
     @property
     def escalation_keyword_list(self) -> list[str]:
         return [k.strip().lower() for k in self.escalation_keywords.split(",") if k.strip()]

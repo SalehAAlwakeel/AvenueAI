@@ -120,3 +120,23 @@ Set all `.env` variables in your hosting dashboard, then point the Meta webhook 
 - Admin dashboard for human agents
 - Voice note transcription
 - WhatsApp template messages for outbound campaigns
+
+---
+
+## Shared AI hub + CRM (added)
+
+The same AI now serves WhatsApp, the website chat and phone calls, and saves every client into a built-in CRM.
+
+| Path | What it does |
+|------|--------------|
+| `/crm` | CRM dashboard (login: `CRM_USERNAME` / `CRM_PASSWORD`): leads from every channel, conversations, status & notes, CSV export |
+| `/crm/tenants` | Tenants: add, edit, import from Excel. Tenants who message on WhatsApp get tenant-mode answers |
+| `/crm/requests` | Requests the AI logged from tenants (maintenance, payments, contract…) |
+| `POST /api/chat` | Website chat (CORS: `ALLOWED_ORIGINS`) |
+| `POST /api/chat/callback` | Website "call me back" form → lead with phone number |
+| `GET /api/vacancies` | Live vacancy list from the Excel file |
+| `POST /api/voice/search`, `POST /api/voice/lead` | ElevenLabs agent tools (header `X-Api-Key: VOICE_API_KEY`) |
+| `POST /api/voice/post-call` | ElevenLabs post-call webhook (HMAC with `ELEVENLABS_WEBHOOK_SECRET`) |
+
+New settings: `CRM_USERNAME`, `CRM_PASSWORD`, `ALLOWED_ORIGINS`, `VOICE_API_KEY`, `ELEVENLABS_WEBHOOK_SECRET`.
+On Fly.io: `fly secrets set CRM_PASSWORD=... VOICE_API_KEY=... ELEVENLABS_WEBHOOK_SECRET=...` then `fly deploy`.

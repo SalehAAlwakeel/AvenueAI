@@ -4,6 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlalchemy.orm import Session
 
 from app.ai import generate_reply, should_escalate
+from app.crm import create_tenant_request, find_tenant, record_inquiry, tenant_reply
 from app.config import Settings, get_settings
 from app.database import (
     SessionLocal,
@@ -42,6 +43,18 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
             db.commit()
             return
 
+        # Existing tenants get tenant-mode answers and their requests are logged in the CRM.
+        tenant = None if is_welcome else find_tenant(db, wa_id)
+        if tenant is not None:
+            history = get_recent_messages(db, wa_id, limit=20)
+            reply_text, request = tenant_reply(settings, history[:-1], user_text, tenant)
+            if request:
+                create_tenant_request(db, tenant, request, user_text)
+            save_message(db, wa_id, "assistant", reply_text)
+            db.commit()
+            await send_text_message(settings, wa_id, reply_text)
+            return
+
         escalate = (not is_welcome) and (
             should_escalate(user_text, settings) or conversation.status == "human"
         )
@@ -54,6 +67,20 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
         )
 
         save_message(db, wa_id, "assistant", payload.text)
+        try:
+            record_inquiry(
+                db,
+                settings,
+                contact_key=wa_id,
+                channel="whatsapp",
+                text=None if is_welcome else user_text,
+                phone=wa_id,
+                name=incoming.get("customer_name"),
+                conversation=conversation,
+                escalated=bool(getattr(payload, "escalated", False)) or escalate,
+            )
+        except Exception:
+            logger.exception("CRM lead update failed for %s", wa_id)
         db.commit()
 
         for video_url in getattr(payload, "video_urls", None) or []:

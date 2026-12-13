@@ -1,0 +1,143 @@
+"""Website chat + shared vacancy API, answered by the same brain as WhatsApp."""
+
+import logging
+import re
+import time
+from collections import defaultdict, deque
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.ai import generate_reply, should_escalate
+from app.config import Settings, get_settings
+from app.crm import find_phone_in_text, normalize_phone, record_inquiry
+from app.database import SessionLocal, get_or_create_conversation, get_recent_messages, save_message
+from app.listings import load_live_listings
+from app.reply_layer import ReplyPayload
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api")
+
+# Simple in-memory rate limit (per IP): enough to stop abuse of the public endpoint.
+_HITS: dict[str, deque] = defaultdict(deque)
+RATE_LIMIT = 20  # requests
+RATE_WINDOW = 60  # seconds
+
+
+def _rate_limit(request: Request) -> None:
+    ip = (request.headers.get("fly-client-ip") or request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = ip or (request.client.host if request.client else "unknown")
+    now = time.time()
+    hits = _HITS[ip]
+    while hits and now - hits[0] > RATE_WINDOW:
+        hits.popleft()
+    if len(hits) >= RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many messages, please wait a minute.")
+    hits.append(now)
+
+
+def _session_key(session_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]", "", session_id or "")[:24]
+    if len(clean) < 8:
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    return f"web:{clean}"
+
+
+class ChatIn(BaseModel):
+    session_id: str = Field(..., max_length=64)
+    message: str = Field(..., min_length=1, max_length=1500)
+    name: str | None = Field(None, max_length=120)
+    phone: str | None = Field(None, max_length=32)
+
+
+class CallbackIn(BaseModel):
+    session_id: str = Field(..., max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    phone: str = Field(..., min_length=7, max_length=32)
+    interest: str | None = Field(None, max_length=300)
+
+
+@router.post("/chat")
+def chat(body: ChatIn, request: Request, settings: Settings = Depends(get_settings)) -> dict:
+    _rate_limit(request)
+    key = _session_key(body.session_id)
+    text = body.message.strip()
+    db = SessionLocal()
+    try:
+        conversation = get_or_create_conversation(db, key, body.name)
+        save_message(db, key, "user", text)
+        escalate = should_escalate(text, settings)
+        history = get_recent_messages(db, key, limit=20)
+        try:
+            payload = generate_reply(settings, history[:-1], text, conversation, force_escalation=escalate)
+        except Exception:
+            # AI temporarily unavailable: still answer politely and keep the lead.
+            logger.exception("AI reply failed for website chat")
+            ar = bool(re.search(r"[\u0600-\u06FF]", text))
+            payload = ReplyPayload(
+                text=(f"عذراً، لم أتمكن من الإجابة الآن. يسعد فريقنا بخدمتك على {settings.agent_phone}"
+                      if ar else f"Sorry, I couldn't answer just now. Our team can help on {settings.agent_phone}"),
+            )
+        save_message(db, key, "assistant", payload.text)
+        phone = normalize_phone(body.phone) or find_phone_in_text(text)
+        record_inquiry(
+            db,
+            settings,
+            contact_key=key,
+            channel="website",
+            text=text,
+            phone=phone,
+            name=body.name,
+            conversation=conversation,
+            escalated=bool(payload.escalated) or escalate,
+        )
+        db.commit()
+        return {"reply": payload.text, "images": payload.image_urls, "videos": payload.video_urls}
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        logger.exception("website chat failed")
+        raise HTTPException(status_code=500, detail="chat failed")
+    finally:
+        db.close()
+
+
+@router.post("/chat/callback")
+def callback(body: CallbackIn, request: Request, settings: Settings = Depends(get_settings)) -> dict:
+    """'Call me back' form in the website chat: saves the visitor as a lead with their number."""
+    _rate_limit(request)
+    key = _session_key(body.session_id)
+    phone = normalize_phone(body.phone)
+    if not phone or len(phone) < 9:
+        raise HTTPException(status_code=400, detail="Invalid phone")
+    db = SessionLocal()
+    try:
+        conversation = get_or_create_conversation(db, key, body.name)
+        record_inquiry(
+            db,
+            settings,
+            contact_key=key,
+            channel="website",
+            phone=phone,
+            name=body.name,
+            conversation=conversation,
+            interest=body.interest,
+            note="طلب اتصال من الموقع" + (f": {body.interest}" if body.interest else ""),
+        )
+        db.commit()
+        return {"ok": True}
+    finally:
+        db.close()
+
+
+@router.get("/vacancies")
+def vacancies(settings: Settings = Depends(get_settings)) -> dict:
+    """Live vacancy list (the same file WhatsApp uses) for the website or other tools."""
+    rows = load_live_listings(settings)
+    keep = [
+        "id", "building_ar", "building_en", "city", "district_ar", "district_en", "unit_ar",
+        "type", "type_ar", "area_sqm", "bedrooms", "bathrooms", "rent_annual", "price_note",
+        "payment_schedule",
+    ]
+    return {"count": len(rows), "units": [{k: r.get(k) for k in keep} for r in rows]}

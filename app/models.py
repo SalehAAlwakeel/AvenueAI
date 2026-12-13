@@ -45,3 +45,64 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text)
     wa_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+# ---------------------------------------------------------------------------
+# CRM
+# ---------------------------------------------------------------------------
+class Lead(Base):
+    """One row per prospective client, whatever channel they used."""
+
+    __tablename__ = "leads"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Phone digits (9665XXXXXXXX) for WhatsApp/phone, or "web:<session>" for anonymous website chats.
+    contact_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    # Message-history keys (Message.wa_id) linked to this lead, comma-separated.
+    wa_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    channel: Mapped[str] = mapped_column(String(16), default="whatsapp")  # whatsapp | website | phone
+    language: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="new")  # new | contacted | viewing | rented | lost
+    interest_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    interest_district: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    interest_building: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    interest_unit: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    interest_listing_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_question: Mapped[str | None] = mapped_column(Text, nullable=True)
+    question_count: Mapped[int] = mapped_column(default=0)
+    escalated: Mapped[bool] = mapped_column(default=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_contact_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class Tenant(Base):
+    __tablename__ = "tenants"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(255))
+    phone: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    building: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    unit: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_start: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_end: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    annual_rent: Mapped[float | None] = mapped_column(nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class TenantRequest(Base):
+    __tablename__ = "tenant_requests"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
+    phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    category: Mapped[str] = mapped_column(String(32), default="other")  # maintenance | payment | contract | other
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="open")  # open | in_progress | done
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
