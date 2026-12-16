@@ -95,7 +95,7 @@ def test_whatsapp_menu_english(client, no_whatsapp_sends):
     assert "How can we help" in no_whatsapp_sends[-1][1]
 
 
-def test_unregistered_tenant_issue_with_photo(client, no_whatsapp_sends):
+def test_unregistered_tenant_issue_text_only(client, no_whatsapp_sends):
     for t in ["مرحبا", "1", "1"]:
         _wa_post(client, "966577777777", t)
     assert "اكتب اسمك" in no_whatsapp_sends[-1][1]
@@ -105,10 +105,10 @@ def test_unregistered_tenant_issue_with_photo(client, no_whatsapp_sends):
     _wa_post(client, "966577777777", "المكيف لا يعمل")
     assert "#" in no_whatsapp_sends[-1][1]
     _wa_media(client, "966577777777", "123456789")
-    assert "تمت إضافة الصورة" in no_whatsapp_sends[-1][1]
+    assert "نصاً فقط" in no_whatsapp_sends[-1][1]
     db = SessionLocal()
     req = db.query(TenantRequest).filter_by(phone="966577777777").one()
-    assert req.category == "maintenance" and req.text == "المكيف لا يعمل" and req.media_ids == "123456789"
+    assert req.category == "maintenance" and req.text == "المكيف لا يعمل" and not req.media_ids
     assert "صالح أفنيو" in (req.tenant_note or "") and req.tenant_id is None
     assert db.query(Lead).filter_by(contact_key="966577777777").count() == 0
     db.close()

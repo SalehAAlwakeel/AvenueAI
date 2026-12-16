@@ -4,16 +4,13 @@
 2. Current tenant, or looking to rent?
    • Rent  → showroom / office / apartment → available units are sent → normal assistant takes over
    • Tenant → (registered by phone, or asked for name + building + unit)
-              → report an issue (text and/or photo)  or  send an inquiry
+              → report an issue  or  send an inquiry (text only; the team follows up for details)
               → saved as a request in the CRM with a reference number
 
 Send 0 / "menu" / "القائمة" at any time to return to the main menu.
 """
 
 import re
-from datetime import datetime, timedelta, timezone
-
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai import apply_listing_state
@@ -47,8 +44,8 @@ TEXT = {
         "en": "{hello}\nChoose a service:\n1️⃣ Report a problem or something broken\n2️⃣ Send an inquiry or request\n\n(Send 0 for the main menu)",
     },
     "tenant_issue": {
-        "ar": "فضلاً اكتب وصفاً لما حدث (مثال: تسريب مياه في دورة المياه). ويمكنك إرسال صورة للمشكلة أيضاً 📷",
-        "en": "Please describe what happened (e.g. water leak in the bathroom). You can also send a photo 📷",
+        "ar": "فضلاً اكتب وصفاً مختصراً لما حدث (مثال: تسريب مياه في دورة المياه).",
+        "en": "Please write a short description of what happened (e.g. water leak in the bathroom).",
     },
     "tenant_inquiry": {
         "ar": "تفضل، اكتب استفسارك أو طلبك وسيصل مباشرة لفريقنا.",
@@ -58,9 +55,9 @@ TEXT = {
         "ar": "✅ تم تسجيل {what} برقم #{id} وسيتواصل معك فريقنا قريباً.\n\nلإضافة بلاغ آخر أرسل 1، لاستفسار آخر أرسل 2، وللقائمة الرئيسية أرسل 0.",
         "en": "✅ Your {what} has been logged as #{id} and our team will contact you soon.\n\nSend 1 to report another issue, 2 for another inquiry, or 0 for the main menu.",
     },
-    "photo_added": {
-        "ar": "📷 تمت إضافة الصورة إلى البلاغ #{id}.",
-        "en": "📷 Photo added to request #{id}.",
+    "text_only": {
+        "ar": "فضلاً اكتب طلبك نصاً فقط ✍️ وسيتواصل معك فريقنا لاحقاً لأي تفاصيل إضافية.",
+        "en": "Please type your request as text only ✍️ Our team will contact you later for any extra details.",
     },
     "none_of_type": {
         "ar": "لا توجد حالياً {kind} متاحة. اختر نوعاً آخر:\n1️⃣ معرض\n2️⃣ مكتب\n3️⃣ شقة سكنية",
@@ -127,24 +124,14 @@ def _show_type(settings: Settings, conversation: Conversation, unit_type: str, l
     return _pay(intro + "\n\n" + cards + TEXT["type_tail"][lang])
 
 
-def _recent_request(db: Session, phone: str) -> TenantRequest | None:
-    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)
-    return db.scalar(
-        select(TenantRequest)
-        .where(TenantRequest.phone == phone, TenantRequest.created_at >= since)
-        .order_by(TenantRequest.id.desc())
-    )
-
-
 def _log_request(db: Session, conversation: Conversation, tenant: Tenant | None, phone: str, category: str,
-                 text: str, media_id: str | None) -> TenantRequest:
+                 text: str) -> TenantRequest:
     item = TenantRequest(
         tenant_id=tenant.id if tenant else None,
         phone=phone,
         category=category,
-        text=(text or "").strip()[:2000] or ("صورة مرفقة" if media_id else "-"),
+        text=(text or "").strip()[:2000] or "-",
         status="open",
-        media_ids=media_id,
         tenant_note=None if tenant else conversation.tenant_note,
     )
     db.add(item)
@@ -225,11 +212,8 @@ def handle_intake(
     tenant = find_tenant(db, wa_id) if conversation.intake_role == "tenant" else None
 
     if stage == "tenant_menu":
-        if media_id:  # extra photo for the request just logged
-            recent = _recent_request(db, wa_id)
-            if recent:
-                recent.media_ids = ",".join(x for x in [recent.media_ids, media_id] if x)
-                return _pay(TEXT["photo_added"][lang].format(id=recent.id))
+        if media_id and not t:
+            return _pay(TEXT["text_only"][lang])
         if t in {"1"}:
             conversation.intake_stage = "tenant_issue"
             return _pay(TEXT["tenant_issue"][lang])
@@ -239,14 +223,16 @@ def handle_intake(
         if not t and not media_id:
             return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
         # Free text from a tenant = an inquiry, saved straight away.
-        item = _log_request(db, conversation, tenant, wa_id, "inquiry", text, media_id)
+        item = _log_request(db, conversation, tenant, wa_id, "inquiry", text)
         return _pay(TEXT["logged"][lang].format(what="استفسارك" if lang == "ar" else "inquiry", id=item.id))
 
     if stage in {"tenant_issue", "tenant_inquiry"}:
-        if not t and not media_id:
+        if media_id and not t:
+            return _pay(TEXT["text_only"][lang])
+        if not t:
             return _pay(TEXT[stage][lang])
         category = "maintenance" if stage == "tenant_issue" else "inquiry"
-        item = _log_request(db, conversation, tenant, wa_id, category, text, media_id)
+        item = _log_request(db, conversation, tenant, wa_id, category, text)
         conversation.intake_stage = "tenant_menu"
         what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
         return _pay(TEXT["logged"][lang].format(what=what, id=item.id))
