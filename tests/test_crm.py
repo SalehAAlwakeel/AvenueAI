@@ -55,15 +55,62 @@ def _wa_post(client, wa_id: str, text: str, name: str = "Ali", msg_id: str | Non
 pytestmark = pytest.mark.skipif(not LISTINGS.exists(), reason="vacancy workbook not present")
 
 
-def test_whatsapp_message_creates_lead(client, no_whatsapp_sends):
-    r = _wa_post(client, "966500000001", "أبحث عن مكتب في العليا")
-    assert r.status_code == 200
-    assert no_whatsapp_sends, "the bot should still reply on WhatsApp"
+def _wa_media(client, wa_id: str, media_id: str, caption: str = ""):
+    body = json.dumps({"entry": [{"changes": [{"value": {
+        "contacts": [{"wa_id": wa_id, "profile": {"name": "X"}}],
+        "messages": [{"from": wa_id, "id": f"wamid.{time.time_ns()}", "timestamp": str(int(time.time())),
+                      "type": "image", "image": {"id": media_id, "caption": caption}}],
+    }}]}]}).encode()
+    sig = "sha256=" + hmac.new(b"app-secret", body, hashlib.sha256).hexdigest()
+    return client.post("/webhook/whatsapp", content=body, headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"})
+
+
+def test_whatsapp_menu_renter_gets_units_and_lead(client, no_whatsapp_sends):
+    _wa_post(client, "966500000001", "السلام عليكم")
+    assert "اختر اللغة" in no_whatsapp_sends[-1][1] and "English" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966500000001", "1")
+    assert "مستأجر حالي" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966500000001", "2")
+    assert "معرض" in no_whatsapp_sends[-1][1] and "مكتب" in no_whatsapp_sends[-1][1] and "شقة" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966500000001", "2")  # office
+    units = no_whatsapp_sends[-1][1]
+    assert "المتاح حالياً من المكاتب" in units and "العليا" in units
+    # The normal assistant takes over afterwards
+    _wa_post(client, "966500000001", "أبحث عن مكتب في العليا")
     db = SessionLocal()
     lead = db.query(Lead).filter_by(contact_key="966500000001").one()
     assert lead.channel == "whatsapp" and lead.phone == "966500000001" and lead.name == "Ali"
-    assert lead.last_question == "أبحث عن مكتب في العليا" and lead.question_count == 1
-    assert lead.interest_type == "office"
+    assert lead.interest_type == "office" and lead.last_question == "أبحث عن مكتب في العليا"
+    db.close()
+
+
+def test_whatsapp_menu_english(client, no_whatsapp_sends):
+    _wa_post(client, "966500000009", "hello")
+    _wa_post(client, "966500000009", "2")
+    assert "current Bait Al-Minhaj tenant" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966500000009", "2")
+    _wa_post(client, "966500000009", "1")  # showroom
+    assert "Available showrooms right now" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966500000009", "0")
+    assert "How can we help" in no_whatsapp_sends[-1][1]
+
+
+def test_unregistered_tenant_issue_with_photo(client, no_whatsapp_sends):
+    for t in ["مرحبا", "1", "1"]:
+        _wa_post(client, "966577777777", t)
+    assert "اكتب اسمك" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966577777777", "فهد – صالح أفنيو – شقة 4")
+    assert "الإبلاغ عن عطل" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966577777777", "1")
+    _wa_post(client, "966577777777", "المكيف لا يعمل")
+    assert "#" in no_whatsapp_sends[-1][1]
+    _wa_media(client, "966577777777", "123456789")
+    assert "تمت إضافة الصورة" in no_whatsapp_sends[-1][1]
+    db = SessionLocal()
+    req = db.query(TenantRequest).filter_by(phone="966577777777").one()
+    assert req.category == "maintenance" and req.text == "المكيف لا يعمل" and req.media_ids == "123456789"
+    assert "صالح أفنيو" in (req.tenant_note or "") and req.tenant_id is None
+    assert db.query(Lead).filter_by(contact_key="966577777777").count() == 0
     db.close()
 
 
@@ -107,13 +154,18 @@ def test_tenant_import_and_tenant_mode(client, no_whatsapp_sends):
     page = client.get("/crm/tenants", auth=AUTH)
     assert "سارة أحمد" in page.text and "966550000002" in page.text
 
+    for t in ["مرحبا", "1", "1"]:
+        _wa_post(client, "966550000002", t, name="Sara")
+    assert "سارة" in no_whatsapp_sends[-1][1] and "مكتب 13" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966550000002", "1", name="Sara")
     _wa_post(client, "966550000002", "عندي تسريب مياه في المكتب", name="Sara")
     db = SessionLocal()
-    req = db.query(TenantRequest).one()
+    req = db.query(TenantRequest).filter_by(phone="966550000002").one()
     assert req.category == "maintenance" and req.status == "open"
     assert db.query(Lead).filter_by(contact_key="966550000002").count() == 0, "tenants are not sales leads"
+    assert req.tenant_id is not None
     db.close()
-    assert "سارة" in no_whatsapp_sends[-1][1]
+    assert "#" in no_whatsapp_sends[-1][1]
 
     reqs = client.get("/crm/requests", auth=AUTH)
     assert "تسريب" in reqs.text

@@ -411,7 +411,7 @@ def tenant_page(tenant_id: int, saved: int = 0, user: str = Depends(require_user
     finally:
         db.close()
     req_rows = "".join(
-        f"<tr><td>{_dt(r.created_at)}</td><td>{_e(REQUEST_CATEGORY_AR.get(r.category, r.category))}</td><td>{_e(r.text)}</td><td>{_status_pill(r.status, REQUEST_STATUS_AR)}</td></tr>"
+        f"<tr><td>{_dt(r.created_at)}</td><td>{_e(REQUEST_CATEGORY_AR.get(r.category, r.category))}</td><td>{_e(r.text)}{_photos(r)}</td><td>{_status_pill(r.status, REQUEST_STATUS_AR)}</td></tr>"
         for r in reqs) or '<tr><td colspan="4" class="muted">لا توجد طلبات.</td></tr>'
     chat = "".join(
         f'<div class="m {"assistant" if m.role == "assistant" else "user"}">{_e(m.content)}<small>{_dt(m.created_at)}</small></div>'
@@ -466,6 +466,27 @@ def tenant_delete(tenant_id: int, user: str = Depends(require_user)):
 # ---------------------------------------------------------------------------
 # Tenant requests
 # ---------------------------------------------------------------------------
+def _photos(r: TenantRequest) -> str:
+    ids = [i for i in (r.media_ids or "").split(",") if i]
+    if not ids:
+        return ""
+    links = " ".join(f'<a href="/crm/media/{_e(i)}" target="_blank" rel="noopener">📷 صورة {n}</a>' for n, i in enumerate(ids, 1))
+    return f'<div style="margin-top:6px">{links}</div>'
+
+
+@router.get("/media/{media_id}")
+async def media(media_id: str, user: str = Depends(require_user), settings: Settings = Depends(get_settings)):
+    """Show a photo a tenant sent on WhatsApp (fetched from Meta with the bot's token)."""
+    from fastapi.responses import Response
+    from app.whatsapp import download_media
+
+    if not media_id.isdigit():
+        raise HTTPException(404)
+    try:
+        data, mime = await download_media(settings, media_id)
+    except Exception:
+        return HTMLResponse("<p dir='rtl' style='font-family:sans-serif'>تعذر تحميل الصورة (روابط صور واتساب تنتهي بعد فترة).</p>", status_code=404)
+    return Response(data, media_type=mime, headers={"Cache-Control": "private, max-age=3600"})
 @router.get("/requests", response_class=HTMLResponse)
 def requests_page(status: str = "", user: str = Depends(require_user)):
     db = SessionLocal()
@@ -479,9 +500,11 @@ def requests_page(status: str = "", user: str = Depends(require_user)):
 
     def row(r: TenantRequest, t: Tenant | None) -> str:
         opts = "".join(f'<option value="{s}" {"selected" if s == r.status else ""}>{REQUEST_STATUS_AR[s]}</option>' for s in REQUEST_STATUSES)
-        who = f'<a href="/crm/tenant/{t.id}">{_e(t.name)}</a><br><span class="muted">{_e(t.building)} · {_e(t.unit)}</span>' if t else _e(r.phone)
+        who = (f'<a href="/crm/tenant/{t.id}">{_e(t.name)}</a><br><span class="muted">{_e(t.building)} · {_e(t.unit)}</span>' if t
+               else f'{_e(r.tenant_note) or "مستأجر غير مسجل"}<br><span class="muted">غير مسجل في قائمة المستأجرين</span>')
+        who += f'<br>{_phone_links(r.phone)}'
         return (f"<tr><td>{_dt(r.created_at)}</td><td>{who}</td><td>{_e(REQUEST_CATEGORY_AR.get(r.category, r.category))}</td>"
-                f"<td>{_e(r.text)}</td><td>{_status_pill(r.status, REQUEST_STATUS_AR)}</td>"
+                f"<td>{_e(r.text)}{_photos(r)}</td><td>{_status_pill(r.status, REQUEST_STATUS_AR)}</td>"
                 f'<td><form class="inline" method="post" action="/crm/request/{r.id}"><select name="status">{opts}</select><button>تحديث</button></form></td></tr>')
 
     rows = "".join(row(r, t) for r, t in items) or '<tr><td colspan="6" class="muted">لا توجد طلبات.</td></tr>'

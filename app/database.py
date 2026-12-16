@@ -57,9 +57,27 @@ def _migrate_conversation_columns() -> None:
             connection.execute(text(statement))
 
 
+def _add_missing_columns(table: str, columns: dict[str, str]) -> None:
+    inspector = inspect(engine)
+    if table not in inspector.get_table_names():
+        return
+    existing = {column["name"] for column in inspector.get_columns(table)}
+    missing = [(name, ddl) for name, ddl in columns.items() if name not in existing]
+    if not missing:
+        return
+    with engine.begin() as connection:
+        for name, ddl in missing:
+            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+
+
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     _migrate_conversation_columns()
+    _add_missing_columns(
+        "conversations",
+        {"intake_stage": "VARCHAR(16)", "intake_role": "VARCHAR(8)", "tenant_note": "TEXT"},
+    )
+    _add_missing_columns("tenant_requests", {"media_ids": "TEXT", "tenant_note": "TEXT"})
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -30,6 +30,10 @@ class Conversation(Base):
     pref_area_sqm: Mapped[float | None] = mapped_column(nullable=True)
     # Sticky reply language: "ar" | "en". Neutral replies (numbers, yes/ok) keep this.
     pref_lang: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    # WhatsApp welcome menu: lang → role → (rent_type | tenant_id → tenant_menu → tenant_issue/tenant_inquiry) → done
+    intake_stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    intake_role: Mapped[str | None] = mapped_column(String(8), nullable=True)  # renter | tenant
+    tenant_note: Mapped[str | None] = mapped_column(Text, nullable=True)  # name/unit typed by an unregistered tenant
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -101,7 +105,9 @@ class TenantRequest(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     tenant_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
     phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    category: Mapped[str] = mapped_column(String(32), default="other")  # maintenance | payment | contract | other
+    category: Mapped[str] = mapped_column(String(32), default="other")  # maintenance | inquiry | payment | contract | other
+    media_ids: Mapped[str | None] = mapped_column(Text, nullable=True)  # WhatsApp media ids (photos), comma-separated
+    tenant_note: Mapped[str | None] = mapped_column(Text, nullable=True)  # for tenants not yet in the tenants list
     text: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16), default="open")  # open | in_progress | done
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

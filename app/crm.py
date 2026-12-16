@@ -30,7 +30,7 @@ LEAD_STATUS_AR = {
 CHANNEL_AR = {"whatsapp": "واتساب", "website": "الموقع", "phone": "اتصال"}
 REQUEST_STATUSES = ["open", "in_progress", "done"]
 REQUEST_STATUS_AR = {"open": "مفتوح", "in_progress": "قيد التنفيذ", "done": "مكتمل"}
-REQUEST_CATEGORY_AR = {"maintenance": "صيانة", "payment": "دفعات", "contract": "عقد", "other": "أخرى"}
+REQUEST_CATEGORY_AR = {"maintenance": "عطل / صيانة", "inquiry": "استفسار", "payment": "دفعات", "contract": "عقد", "other": "أخرى"}
 TYPE_AR = {"office": "مكتب", "showroom": "معرض", "apartment": "شقة", "shop": "محل", "land": "أرض"}
 
 _PHONE_RE = re.compile(r"(?:\+?966|00966|0)?5\d{8}")

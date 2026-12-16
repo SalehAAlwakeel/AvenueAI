@@ -133,6 +133,30 @@ def extract_incoming_messages(payload: dict) -> list[dict]:
                     )
                     continue
 
+                # Photos / documents (e.g. a tenant showing a problem): keep the media id + caption.
+                if msg_type in {"image", "document"}:
+                    media = message.get(msg_type, {}) or {}
+                    messages.append(
+                        {
+                            "wa_id": wa_id,
+                            "wa_message_id": message.get("id"),
+                            "customer_name": contacts.get(wa_id),
+                            "text": (media.get("caption") or "").strip(),
+                            "media_id": media.get("id"),
+                            "event": msg_type,
+                        }
+                    )
+                    continue
+
+                # Tapped reply buttons / list items arrive as "interactive" or "button".
+                if msg_type == "interactive":
+                    inter = message.get("interactive", {}) or {}
+                    title = (inter.get("button_reply") or inter.get("list_reply") or {}).get("title", "")
+                    if title:
+                        messages.append({"wa_id": wa_id, "wa_message_id": message.get("id"),
+                                         "customer_name": contacts.get(wa_id), "text": title.strip(), "event": "text"})
+                    continue
+
                 if msg_type != "text":
                     continue
 
@@ -147,3 +171,15 @@ def extract_incoming_messages(payload: dict) -> list[dict]:
                 )
 
     return messages
+
+
+async def download_media(settings: Settings, media_id: str) -> tuple[bytes, str]:
+    """Fetch a WhatsApp media file (for showing tenant photos in the CRM)."""
+    headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
+    async with httpx.AsyncClient(timeout=30) as client:
+        meta = await client.get(f"{GRAPH_API_BASE}/{media_id}", headers=headers)
+        meta.raise_for_status()
+        info = meta.json()
+        file = await client.get(info["url"], headers=headers)
+        file.raise_for_status()
+        return file.content, info.get("mime_type") or file.headers.get("content-type", "application/octet-stream")
