@@ -1,7 +1,7 @@
 from app.config import Settings
 from app.i18n import resolve_lang
 from app.models import Conversation, Message
-from app.query_classifier import is_greeting_message, is_listing_query, is_unit_followup
+from app.query_classifier import is_greeting_message, is_listing_query, is_unit_choice, is_unit_followup
 from app.reply_layer import (
     ListingReplyState,
     ReplyPayload,
@@ -64,8 +64,8 @@ def generate_reply(
         reset_flow(conversation)
         return _escalation_reply(settings, user_message, conversation)
 
-    # After units are shown: yes/more info → video + contacts; visit → manager; rent → CEO.
-    if conversation.listing_match_ids and is_unit_followup(user_message):
+    # After units are shown: the customer picks a unit → hand over to the leasing team.
+    if conversation.listing_match_ids and (is_unit_followup(user_message) or is_unit_choice(user_message)):
         payload = handle_unit_followup(settings, user_message, conversation)
         if payload is not None:
             return payload

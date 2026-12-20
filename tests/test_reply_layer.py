@@ -290,41 +290,52 @@ def test_cards_ask_for_more_info_not_viewing(settings: Settings, conversation: C
     assert state is not None
 
 
-def test_more_info_sends_contacts_not_escalation(settings: Settings, conversation: Conversation):
+HANDOVER_LINK = "https://wa.me/966554898000?text="
+
+
+def test_choosing_a_unit_hands_over_to_leasing_team(settings: Settings, conversation: Conversation):
     reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
     conversation.listing_match_ids = ",".join(state.match_ids)
     conversation.listing_offset = state.offset
 
     payload = handle_unit_followup(settings, "نعم عن الأولى", conversation)
     assert payload is not None
-    assert payload.escalated is False
-    assert conversation.status != "human"
-    assert "+966592662000" in payload.text or settings.ceo_phone in payload.text
-    assert "مدير المبنى" in payload.text
-    assert "الاستئجار" in payload.text
+    assert payload.escalated is True
+    assert payload.handover and payload.handover["listing_id"] == state.match_ids[0]
+    assert HANDOVER_LINK in payload.text
+    assert "فريق التأجير" in payload.text
+    assert settings.ceo_phone not in payload.text
 
 
-def test_visit_returns_manager_phone(settings: Settings, conversation: Conversation):
-    live = load_live_listings(settings)
-    target = next(row for row in live if row.get("district_en") == "Al Malaz")
-    target["building_manager_phone"] = "+966500000001"
-    conversation.listing_match_ids = target["id"]
-    conversation.listing_offset = 1
+def test_choosing_by_number_hands_over(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
+    if len(state.match_ids) < 2:
+        pytest.skip("needs two matches")
+    for choice in ("2", "٢", "رقم 2", "الثانية"):
+        conversation.listing_match_ids = ",".join(state.match_ids)
+        conversation.listing_offset = state.offset
+        payload = handle_unit_followup(settings, choice, conversation)
+        assert payload is not None, choice
+        assert payload.handover["listing_id"] == state.match_ids[1], choice
+        assert HANDOVER_LINK in payload.text
 
-    payload = handle_unit_followup(settings, "أبي أزور", conversation)
-    assert payload is not None
-    assert "+966500000001" in payload.text
-    assert "زيارة" in payload.text or "معاينة" in payload.text
 
-
-def test_rent_returns_ceo_phone(settings: Settings, conversation: Conversation):
+def test_rent_intent_hands_over(settings: Settings, conversation: Conversation):
     reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
     conversation.listing_match_ids = state.match_ids[0]
     conversation.listing_offset = 1
 
     payload = handle_unit_followup(settings, "أبي أستأجر", conversation)
     assert payload is not None
-    assert settings.ceo_phone in payload.text
+    assert payload.handover is not None
+    assert HANDOVER_LINK in payload.text
+
+
+def test_unrelated_text_is_not_a_choice(settings: Settings, conversation: Conversation):
+    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
+    conversation.listing_match_ids = ",".join(state.match_ids)
+    conversation.listing_offset = state.offset
+    assert handle_unit_followup(settings, "عندكم مكاتب في العليا؟", conversation) is None
 
 
 def test_more_info_ambiguous_asks_which(settings: Settings, conversation: Conversation):
@@ -334,7 +345,7 @@ def test_more_info_ambiguous_asks_which(settings: Settings, conversation: Conver
 
     payload = handle_unit_followup(settings, "أبغى تفاصيل أكثر", conversation)
     assert payload is not None
-    assert payload.escalated is False
+    assert payload.handover is None
     assert "أي وحدة" in payload.text
 
 

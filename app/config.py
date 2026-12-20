@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     agent_phone: str = "+966562662000"
     # CEO / leasing office — shared for all "I want to rent" follow-ups.
     ceo_phone: str = "+966592662000"
+    # WhatsApp number the leasing team uses. When a customer picks a unit,
+    # the bot hands the chat over to this number and notifies it.
+    handover_phone: str = "+966554898000"
     business_description: str = (
         "A Saudi national investment and real estate development company founded in 2002, "
         "based in Riyadh. We specialize in property sales, rentals, investment opportunities, "

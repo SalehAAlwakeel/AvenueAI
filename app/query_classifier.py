@@ -350,6 +350,18 @@ def is_detail_skip(text: str) -> bool:
     return is_budget_skip(text)
 
 
+def is_unit_choice(text: str) -> bool:
+    """A short reply that picks one of the shown units: "2", "٢", "رقم 2",
+    "الثانية", "the first one"."""
+    cleaned = _normalize(text).strip(" !.؟?،,")
+    if not cleaned or len(cleaned) > 25:
+        return False
+    cleaned = cleaned.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if re.fullmatch(r"(رقم|الوحدة|وحدة|unit|no\.?|number|#)?\s*\d{1,3}", cleaned):
+        return True
+    return any(word in cleaned for word in _ORDINAL_MAP)
+
+
 def extract_property_selection(text: str, shown_rows: list[dict]) -> dict | None:
     """Figure out which of the recently shown units the customer means.
 

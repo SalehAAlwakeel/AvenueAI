@@ -1,4 +1,5 @@
 import logging
+import re
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
@@ -23,6 +24,28 @@ from app.whatsapp import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+async def notify_leasing_team(settings: Settings, wa_id: str, name: str | None, handover: dict) -> None:
+    """Tell the leasing team's WhatsApp number that a customer chose a unit.
+
+    WhatsApp only delivers this free-text message if the leasing number has
+    messaged the business number in the last 24 hours. Either way the lead is
+    saved in the CRM and the customer has a direct link to the team."""
+    team = re.sub(r"\D", "", settings.handover_phone)
+    if not team or team == re.sub(r"\D", "", wa_id):
+        return
+    body = (
+        "🔔 عميل مهتم بالاستئجار\n"
+        f"الاسم: {name or 'غير معروف'}\n"
+        f"الرقم: +{wa_id}\n\n"
+        f"الوحدة:\n{handover.get('unit', '')}\n\n"
+        f"للرد على العميل: https://wa.me/{wa_id}"
+    )
+    try:
+        await send_text_message(settings, team, body)
+    except Exception:
+        logger.warning("Could not notify leasing team %s about %s (24-hour window?)", team, wa_id)
 
 
 async def process_incoming_message(settings: Settings, incoming: dict) -> None:
@@ -104,6 +127,10 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
                 logger.exception("Failed to send image %s to %s", image_url, wa_id)
 
         await send_text_message(settings, wa_id, payload.text)
+
+        handover = getattr(payload, "handover", None)
+        if handover and settings.handover_phone:
+            await notify_leasing_team(settings, wa_id, incoming.get("customer_name"), handover)
     except Exception:
         logger.exception("Failed to process message from %s", wa_id)
         db.rollback()

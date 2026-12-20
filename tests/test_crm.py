@@ -213,3 +213,22 @@ def test_voice_tools_and_post_call(client):
     assert lead.channel == "phone" and lead.last_question == "أبغى شقة في الملز" and "apartment" in lead.notes
     assert db.query(Message).filter_by(wa_id="966560000004").count() == 2
     db.close()
+
+
+def test_whatsapp_choosing_unit_hands_over_to_leasing_number(client, no_whatsapp_sends):
+    wa = "966500000077"
+    for t in ["السلام عليكم", "1", "2", "2"]:  # Arabic → renting → offices
+        _wa_post(client, wa, t, name="Sara")
+    assert "المتاح حالياً من المكاتب" in no_whatsapp_sends[-1][1]
+    before = len(no_whatsapp_sends)
+    _wa_post(client, wa, "1", name="Sara")  # picks the first office shown
+    new = no_whatsapp_sends[before:]
+    to_customer = [b for to, b in new if to == wa]
+    to_team = [b for to, b in new if to == "966554898000"]
+    assert to_customer and "https://wa.me/966554898000?text=" in to_customer[-1]
+    assert "فريق التأجير" in to_customer[-1]
+    assert to_team and "Sara" in to_team[0] and "+966500000077" in to_team[0] and f"https://wa.me/{wa}" in to_team[0]
+    db = SessionLocal()
+    lead = db.query(Lead).filter_by(contact_key=wa).one()
+    assert lead.escalated and lead.interest_listing_id
+    db.close()

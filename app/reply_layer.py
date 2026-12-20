@@ -1,4 +1,5 @@
 import re
+from urllib.parse import quote
 from dataclasses import dataclass
 
 import pandas as pd
@@ -31,6 +32,8 @@ from app.query_classifier import (
     is_affirmative,
     is_detail_skip,
     is_more_info_request,
+    is_unit_choice,
+    is_unit_followup,
     is_paging_request,
     is_rent_intent,
     is_visit_request,
@@ -186,6 +189,22 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "Unit:\n{unit}"
         ),
     },
+    "handover": {
+        "ar": (
+            "اخترت هذه الوحدة:\n{unit}\n\n"
+            "ممتاز! 🤝 حوّلنا طلبك إلى فريق التأجير وسيتواصلون معك قريباً.\n\n"
+            "وللتواصل معهم مباشرة على واتساب الآن، اضغط هنا:\n{link}"
+        ),
+        "en": (
+            "You chose this unit:\n{unit}\n\n"
+            "Great! 🤝 We've passed your request to our leasing team and they'll contact you shortly.\n\n"
+            "To chat with them on WhatsApp right now, tap here:\n{link}"
+        ),
+    },
+    "handover_prefill": {
+        "ar": "أرغب باستئجار الوحدة {id}",
+        "en": "I'd like to rent unit {id}",
+    },
     "manager_missing": {
         "ar": "رقم مدير المبنى غير متوفر حالياً. للتواصل مع الإدارة: {ceo_phone}",
         "en": "Building manager number is not available yet. Contact management: {ceo_phone}",
@@ -228,6 +247,8 @@ class ReplyPayload:
     image_urls: list[str] = None  # type: ignore[assignment]
     video_urls: list[str] = None  # type: ignore[assignment]
     escalated: bool = False
+    # Set when the customer chose a unit and is handed over to the leasing team.
+    handover: dict | None = None
 
     def __post_init__(self):
         if self.image_urls is None:
@@ -629,16 +650,24 @@ def handle_more_info(settings, text: str, conversation: Conversation) -> ReplyPa
     return handle_unit_followup(settings, text, conversation)
 
 
+def _wa_digits(phone: str) -> str:
+    return re.sub(r"\D", "", phone or "")
+
+
+def handover_link(settings, row: dict, lang: str) -> str:
+    unit = row.get("unit_ar") if lang == "ar" else (row.get("unit_en") or row.get("unit_ar"))
+    building = row.get("building_ar") if lang == "ar" else (row.get("building_en") or row.get("building_ar"))
+    prefill = _msg("handover_prefill", lang, unit=unit or row.get("id"), building=building or "", id=row.get("id"))
+    return f"https://wa.me/{_wa_digits(settings.handover_phone)}?text={quote(prefill)}"
+
+
 def handle_unit_followup(settings, text: str, conversation: Conversation) -> ReplyPayload | None:
-    """After units are shown: more info (video + contacts), visit → manager, rent → CEO."""
+    """After units are shown, the customer picks one (number, "the second", "I want
+    to rent it", more info, visit). We confirm the unit, send its video if there is
+    one, and hand the chat over to the leasing team's WhatsApp number."""
     if not conversation.listing_match_ids:
         return None
-    if not (
-        is_more_info_request(text)
-        or is_affirmative(text)
-        or is_visit_request(text)
-        or is_rent_intent(text)
-    ):
+    if not (is_unit_followup(text) or is_unit_choice(text)):
         return None
 
     lang = resolve_lang(text, conversation)
@@ -647,38 +676,20 @@ def handle_unit_followup(settings, text: str, conversation: Conversation) -> Rep
     if row is None:
         return ReplyPayload(text=_msg("which_property", lang))
 
-    # Keep focus on the chosen unit for later visit/rent replies.
+    # Keep focus on the chosen unit.
     conversation.listing_match_ids = str(row["id"])
     conversation.listing_offset = 1
     conversation.flow_stage = "shown"
 
     unit_summary = format_unit_card(row, lang)
-    ceo_phone = getattr(settings, "ceo_phone", None) or settings.agent_phone
-    manager_phone = _manager_phone(row, settings) or _msg("manager_missing", lang, ceo_phone=ceo_phone)
-
-    if is_visit_request(text) and not (is_more_info_request(text) or is_affirmative(text)):
-        return ReplyPayload(
-            text=_msg("visit_contact", lang, unit=unit_summary, manager_phone=manager_phone)
-        )
-
-    if is_rent_intent(text) and not (is_more_info_request(text) or is_affirmative(text)):
-        return ReplyPayload(
-            text=_msg("rent_contact", lang, unit=unit_summary, ceo_phone=ceo_phone)
-        )
-
     video_urls = _split_urls(row.get("video_urls"))
     image_urls = _split_urls(row.get("image_urls")) if not video_urls else []
-    key = "more_info_with_video" if video_urls else "more_info_no_video"
     return ReplyPayload(
-        text=_msg(
-            key,
-            lang,
-            unit=unit_summary,
-            manager_phone=manager_phone,
-            ceo_phone=ceo_phone,
-        ),
+        text=_msg("handover", lang, unit=unit_summary, link=handover_link(settings, row, lang)),
         video_urls=video_urls,
         image_urls=image_urls,
+        escalated=True,
+        handover={"listing_id": str(row["id"]), "unit": format_unit_card(row, "ar")},
     )
 
 
