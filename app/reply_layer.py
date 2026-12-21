@@ -253,6 +253,8 @@ class ReplyPayload:
     tenant_switch: bool = False
     # What the assistant learnt about the customer this turn (for CRM notes).
     profile_note: str | None = None
+    # Menu step done; the assistant should now answer this earlier question.
+    ai_question: str | None = None
 
     def __post_init__(self):
         if self.image_urls is None:

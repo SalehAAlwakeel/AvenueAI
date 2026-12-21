@@ -123,6 +123,10 @@ async def _process(settings: Settings, incoming: dict) -> None:
         # Welcome menu: language → tenant / renter → ...
         menu_reply = handle_intake(db, settings, conversation, wa_id, text, media_id=media_id,
                                    is_welcome=is_welcome, idle_hours=idle)
+        ai_lang = None
+        if menu_reply is not None and menu_reply.ai_question:
+            # Language just chosen: answer the question they asked in their first message.
+            text, ai_lang, menu_reply = menu_reply.ai_question, conversation.pref_lang, None
         if menu_reply is not None:
             save_message(db, wa_id, "assistant", menu_reply.text)
             if conversation.intake_role == "renter":
@@ -144,7 +148,7 @@ async def _process(settings: Settings, incoming: dict) -> None:
         history = get_recent_messages(db, wa_id, limit=24)
         # The AI call is slow (seconds): run it off the event loop so other customers aren't blocked.
         payload = await asyncio.to_thread(
-            generate_reply, settings, history[:-1], text, conversation, False, "whatsapp"
+            generate_reply, settings, history[:-1], text, conversation, False, "whatsapp", ai_lang
         )
 
         reply_text = payload.text
@@ -165,7 +169,7 @@ async def _process(settings: Settings, incoming: dict) -> None:
                 settings,
                 contact_key=wa_id,
                 channel="whatsapp",
-                text=None if is_welcome else user_text,
+                text=None if is_welcome else (text if ai_lang else user_text),
                 phone=wa_id,
                 name=incoming.get("customer_name"),
                 conversation=conversation,

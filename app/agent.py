@@ -729,8 +729,9 @@ def run_agent(
     *,
     channel: str = "whatsapp",
     client=None,
+    lang: str | None = None,
 ) -> ReplyPayload:
-    lang = _reply_lang(user_message, conversation)
+    lang = lang if lang in {"ar", "en"} else _reply_lang(user_message, conversation)
     state = TurnState(lang=lang, channel=channel)
     runner = ToolRunner(settings, conversation, state)
     client = client or OpenAI(api_key=settings.openai_api_key, timeout=30.0, max_retries=0)

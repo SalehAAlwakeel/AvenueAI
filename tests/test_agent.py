@@ -279,18 +279,30 @@ def test_whatsapp_full_flow_menu_then_ai_then_handover(client, settings, use_ai,
     db.close()
 
 
-def test_whatsapp_first_message_with_a_real_question_skips_the_menu(client, settings, use_ai, sends):
+def test_whatsapp_first_question_gets_greeting_then_is_answered(client, settings, use_ai, sends):
+    wa = "966511110002"
     fake = use_ai(FakeAI([
         {"tools": [("show_units", {"unit_ids": ["BM-OFF-001", "BM-OFF-002"]})]},
         {"text": "Here are our offices in Al Olaya:\n[UNITS]\nWhich one suits you?"},
     ]))
-    _wa_post(client, "966511110002", "Hi, do you have offices in Olaya?")
-    assert fake.calls, "the assistant should answer directly"
-    assert "Choose your language" not in sends[-1][1] and "SAR 192,100" in sends[-1][1]
+    _wa_post(client, wa, "Hi, do you have offices in Olaya?")
+    assert "اختر اللغة / Choose your language" in sends[-1][1] and not fake.calls
+    _wa_post(client, wa, "2")  # English
+    assert fake.calls, "the remembered question is answered right after the language choice"
+    assert fake.calls[0]["messages"][-1]["content"] == "Hi, do you have offices in Olaya?"
+    assert "SAR 192,100" in sends[-1][1] and "Choose" not in sends[-1][1]
     db = SessionLocal()
-    c = db.query(Conversation).filter_by(wa_id="966511110002").one()
-    assert c.pref_lang == "en" and c.intake_stage == "done" and c.pref_unit_type == "office"
+    c = db.query(Conversation).filter_by(wa_id=wa).one()
+    assert c.pref_lang == "en" and c.intake_stage == "done" and c.pref_unit_type == "office" and not c.pending_request
     db.close()
+
+
+def test_chosen_language_wins_over_the_language_of_the_question(client, settings, use_ai, sends):
+    wa = "966511110013"
+    fake = use_ai(FakeAI([{"text": "أبشر، عندنا مكتبين في العليا"}]))
+    _wa_post(client, wa, "do you have offices in Olaya?")
+    _wa_post(client, wa, "1")  # Arabic
+    assert "Reply language: Arabic" in fake.calls[0]["messages"][0]["content"]
 
 
 def test_whatsapp_plain_greeting_still_gets_the_language_menu(client, settings, use_ai, sends):
@@ -311,6 +323,8 @@ def test_whatsapp_type_menu_with_details_goes_to_ai(client, settings, use_ai, se
 def test_whatsapp_tenant_describes_problem_first(client, settings, use_ai, sends):
     wa = "966511110005"
     _wa_post(client, wa, "المكيف خربان في مكتبي من أمس")
+    assert "اختر اللغة" in sends[-1][1]
+    _wa_post(client, wa, "1")
     assert "سجّلنا ملاحظتك" in sends[-1][1]
     _wa_post(client, wa, "سلمان – العليا أفنيو – مكتب 13")
     assert "#" in sends[-1][1] and "تم تسجيل بلاغك" in sends[-1][1]
@@ -435,6 +449,8 @@ def test_tenant_typing_1_instead_of_name_is_asked_again(client, settings, use_ai
 def test_report_a_problem_first_message_goes_to_tenant_services(client, settings, use_ai, sends):
     fake = use_ai(FakeAI([]))
     _wa_post(client, "966511110011", "ابي ابلغ عن مشكلة في الكهرباء")
+    assert "اختر اللغة" in sends[-1][1]
+    _wa_post(client, "966511110011", "1")
     assert "سجّلنا ملاحظتك" in sends[-1][1] and not fake.calls
 
 

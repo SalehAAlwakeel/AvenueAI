@@ -65,13 +65,14 @@ def generate_reply(
     conversation: Conversation,
     force_escalation: bool = False,
     channel: str = "whatsapp",
+    lang: str | None = None,
 ) -> ReplyPayload:
     """Answer a renter. The AI agent is the brain; the older rule-based flow answers if the AI is unreachable."""
     if settings.agent_enabled:
         from app.agent import run_agent
 
         try:
-            return run_agent(settings, history, user_message, conversation, channel=channel)
+            return run_agent(settings, history, user_message, conversation, channel=channel, lang=lang)
         except Exception:
             logger.exception("AI agent failed; answering with the rule-based assistant")
             force_escalation = force_escalation or should_escalate(user_message, settings)

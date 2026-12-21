@@ -276,20 +276,29 @@ def handle_intake(
         reset_flow(conversation)
         return _pay(TEXT["role"][_lang(conversation)])
 
-    # First message ever
+    # First message ever: always the Arabic + English greeting with the language choice.
+    # If they already asked something, remember it and answer it once the language is chosen.
     if stage is None:
-        if media_id and not t:
-            conversation.intake_stage = "lang"
-            return _pay(TEXT["lang"])
-        if _is_pure_greeting(text) or not _is_substantive(text):
-            conversation.intake_stage = "lang"
-            return _pay(TEXT["lang"])
-        return _route_free_text(db, conversation, wa_id, text)
+        conversation.intake_stage = "lang"
+        conversation.pending_request = (text or "").strip()[:2000] if (t and _is_substantive(text) and not _is_pure_greeting(text)) else None
+        return _pay(TEXT["lang"])
 
     if stage == "lang":
         choice = _choice(text, {"ar": ["1", "ar", "arabic", "عربي", "العربية", "عربية"], "en": ["2", "en", "english", "انجليزي", "إنجليزي", "الانجليزية"]})
         if choice:
             conversation.pref_lang = choice
+            pending = conversation.pending_request
+            conversation.pending_request = None
+            if pending:
+                if _has_any(pending, TENANT_WORDS) and not _has_any(pending, ["ابي استأجر", "أبي أستأجر", "want to rent", "looking to rent"]):
+                    return _tenant_entry(db, conversation, wa_id, choice, pending=pending)
+                # A renter's question: the assistant answers it now, in the chosen language.
+                conversation.intake_role = "renter"
+                conversation.intake_stage = "done"
+                unit_type = _detect_type(pending)
+                if unit_type:
+                    conversation.pref_unit_type = unit_type
+                return ReplyPayload(text="", ai_question=pending)
             conversation.intake_stage = "role"
             return _pay(TEXT["role"][choice])
         if not t or _is_pure_greeting(text) or not _is_substantive(text):
