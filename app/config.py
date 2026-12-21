@@ -13,9 +13,9 @@ class Settings(BaseSettings):
     whatsapp_app_secret: str
 
     openai_api_key: str
-    openai_model: str = "gpt-4o-mini"
-    openai_chat_model: str = "gpt-4o"
-    openai_router_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-6-luna"
+    openai_chat_model: str = "gpt-6-luna"
+    openai_router_model: str = "gpt-6-luna"
     smart_ai_enabled: bool = True
 
     app_host: str = "0.0.0.0"
@@ -30,6 +30,17 @@ class Settings(BaseSettings):
     # WhatsApp number the leasing team uses. When a customer picks a unit,
     # the bot hands the chat over to this number and notifies it.
     handover_phone: str = "+966554898000"
+
+    # --- Conversation brain (AI agent with tools) ---------------------------
+    agent_enabled: bool = True
+    # Main model, then fallbacks tried in order if a model is unavailable.
+    openai_agent_model: str = "gpt-6.2-sol"
+    openai_agent_fallbacks: str = "gpt-6.1-terra,gpt-6-luna,gpt-4o"
+    # Voice notes → text
+    openai_transcribe_model: str = "gpt-transcribe"
+    openai_transcribe_fallbacks: str = "gpt-4o-mini-transcribe,whisper-1"
+    # Used in links sent to the leasing team (CRM lead page)
+    public_base_url: str = "https://bait-al-minhaj-ai.fly.dev"
     business_description: str = (
         "A Saudi national investment and real estate development company founded in 2002, "
         "based in Riyadh. We specialize in property sales, rentals, investment opportunities, "

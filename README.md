@@ -140,3 +140,22 @@ The same AI now serves WhatsApp, the website chat and phone calls, and saves eve
 
 New settings: `CRM_USERNAME`, `CRM_PASSWORD`, `ALLOWED_ORIGINS`, `VOICE_API_KEY`, `ELEVENLABS_WEBHOOK_SECRET`.
 On Fly.io: `fly secrets set CRM_PASSWORD=... VOICE_API_KEY=... ELEVENLABS_WEBHOOK_SECRET=...` then `fly deploy`.
+
+## The conversation brain (AI agent)
+
+`app/agent.py` answers renters on WhatsApp and the website. The AI model (default `gpt-6.2-sol`,
+falling back to `gpt-6.1-terra`, `gpt-6-luna`, then `gpt-4o`) understands the customer and uses tools;
+the code does what must never be wrong:
+
+* **Unit cards and prices** come from the vacancy sheet (`show_units`), never typed by the AI.
+* **Hand-over** (`hand_over_to_leasing_team`): the customer gets a WhatsApp link to the leasing team
+  (`HANDOVER_PHONE`, +966 55 489 8000) and the team gets an alert with the unit, the AI's summary and
+  a link to the CRM record. Asking for a person always hands over, even if the AI forgets.
+* **Tenants** who reach the assistant are switched to the tenant menu (`start_tenant_services`).
+* **Voice notes** are transcribed and answered like text.
+* If OpenAI is unreachable, the older rule-based assistant answers instead.
+
+The menu (language → tenant/renter → type) is still shown for greetings; a customer who writes a real
+question is answered directly instead of being sent back to the menu.
+
+Tests: `pytest` (the AI is replaced by a scripted stand-in in `tests/test_agent.py`).

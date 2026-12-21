@@ -34,6 +34,12 @@ class Conversation(Base):
     intake_stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
     intake_role: Mapped[str | None] = mapped_column(String(8), nullable=True)  # renter | tenant
     tenant_note: Mapped[str | None] = mapped_column(Text, nullable=True)  # name/unit typed by an unregistered tenant
+    # Unit the customer chose (set when they are handed over to the leasing team)
+    chosen_listing_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Phone a website visitor typed in the chat
+    contact_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # A problem a tenant described before telling us who they are (logged once they do)
+    pending_request: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

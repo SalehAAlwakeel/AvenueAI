@@ -5,15 +5,17 @@ import re
 import time
 from collections import defaultdict, deque
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.ai import generate_reply, should_escalate
+from app.ai import generate_reply
 from app.config import Settings, get_settings
 from app.crm import find_phone_in_text, normalize_phone, record_inquiry
 from app.database import SessionLocal, get_or_create_conversation, get_recent_messages, save_message
 from app.listings import load_live_listings
+from app.handover import team_alert_text
 from app.reply_layer import ReplyPayload
+from app.whatsapp import send_text_message_sync
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
@@ -57,42 +59,75 @@ class CallbackIn(BaseModel):
     interest: str | None = Field(None, max_length=300)
 
 
+WEBSITE_WHATSAPP = "+966 59 202 8028"
+TENANT_WEB_NOTE = {
+    "ar": "للمستأجرين الحاليين: راسلنا على واتساب {wa} واختر «مستأجر حالي» لتسجيل البلاغ أو الاستفسار وسيتابعه فريقنا.",
+    "en": "For current tenants: message us on WhatsApp {wa} and choose \"current tenant\" to log your request — our team will follow up.",
+}
+
+
+def _alert_team_sync(settings: Settings, name: str | None, phone: str | None, handover: dict, lead_id: int | None) -> None:
+    team = re.sub(r"\D", "", settings.handover_phone)
+    if not team:
+        return
+    try:
+        send_text_message_sync(settings, team, team_alert_text(settings, channel="website", name=name, phone=phone,
+                                                               handover=handover, lead_id=lead_id))
+    except Exception:
+        logger.warning("Could not alert the leasing team about a website visitor (24-hour window?)")
+
+
 @router.post("/chat")
-def chat(body: ChatIn, request: Request, settings: Settings = Depends(get_settings)) -> dict:
+def chat(body: ChatIn, request: Request, background: BackgroundTasks, settings: Settings = Depends(get_settings)) -> dict:
     _rate_limit(request)
     key = _session_key(body.session_id)
     text = body.message.strip()
     db = SessionLocal()
     try:
         conversation = get_or_create_conversation(db, key, body.name)
+        phone = normalize_phone(body.phone) or find_phone_in_text(text)
+        if phone:
+            conversation.contact_phone = phone
         save_message(db, key, "user", text)
-        escalate = should_escalate(text, settings)
-        history = get_recent_messages(db, key, limit=20)
+        history = get_recent_messages(db, key, limit=24)
         try:
-            payload = generate_reply(settings, history[:-1], text, conversation, force_escalation=escalate)
+            payload = generate_reply(settings, history[:-1], text, conversation, False, "website")
         except Exception:
             # AI temporarily unavailable: still answer politely and keep the lead.
             logger.exception("AI reply failed for website chat")
             ar = bool(re.search(r"[\u0600-\u06FF]", text))
             payload = ReplyPayload(
-                text=(f"عذراً، لم أتمكن من الإجابة الآن. يسعد فريقنا بخدمتك على {settings.agent_phone}"
-                      if ar else f"Sorry, I couldn't answer just now. Our team can help on {settings.agent_phone}"),
+                text=(f"عذراً، لم أتمكن من الإجابة الآن. يسعد فريقنا بخدمتك على واتساب {WEBSITE_WHATSAPP}"
+                      if ar else f"Sorry, I couldn't answer just now. Our team can help on WhatsApp {WEBSITE_WHATSAPP}"),
             )
-        save_message(db, key, "assistant", payload.text)
-        phone = normalize_phone(body.phone) or find_phone_in_text(text)
-        record_inquiry(
+        reply = payload.text
+        if payload.tenant_switch:
+            lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
+            reply = f"{reply}\n\n{TENANT_WEB_NOTE[lang].format(wa=WEBSITE_WHATSAPP)}".strip()
+        save_message(db, key, "assistant", reply)
+        notes = []
+        if payload.profile_note:
+            notes.append(f"معلومات العميل: {payload.profile_note}")
+        if payload.handover:
+            notes.append("تم التحويل لفريق التأجير" + (f": {payload.handover.get('summary')}" if payload.handover.get("summary") else ""))
+        lead = record_inquiry(
             db,
             settings,
             contact_key=key,
             channel="website",
             text=text,
-            phone=phone,
-            name=body.name,
+            phone=phone or conversation.contact_phone,
+            name=body.name or conversation.customer_name,
             conversation=conversation,
-            escalated=bool(payload.escalated) or escalate,
+            escalated=bool(payload.escalated),
+            note="\n".join(notes) or None,
         )
+        db.flush()
+        lead_id, lead_name, lead_phone = lead.id, lead.name, lead.phone
         db.commit()
-        return {"reply": payload.text, "images": payload.image_urls, "videos": payload.video_urls}
+        if payload.handover:
+            background.add_task(_alert_team_sync, settings, lead_name, lead_phone, payload.handover, lead_id)
+        return {"reply": reply, "images": payload.image_urls, "videos": payload.video_urls}
     except HTTPException:
         raise
     except Exception:

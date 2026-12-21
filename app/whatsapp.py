@@ -148,6 +148,29 @@ def extract_incoming_messages(payload: dict) -> list[dict]:
                     )
                     continue
 
+                # Voice notes: transcribed to text later.
+                if msg_type == "audio":
+                    media = message.get("audio", {}) or {}
+                    messages.append(
+                        {
+                            "wa_id": wa_id,
+                            "wa_message_id": message.get("id"),
+                            "customer_name": contacts.get(wa_id),
+                            "text": "",
+                            "media_id": media.get("id"),
+                            "event": "audio",
+                        }
+                    )
+                    continue
+
+                # Quick-reply template buttons
+                if msg_type == "button":
+                    title = (message.get("button") or {}).get("text", "")
+                    if title:
+                        messages.append({"wa_id": wa_id, "wa_message_id": message.get("id"),
+                                         "customer_name": contacts.get(wa_id), "text": title.strip(), "event": "text"})
+                    continue
+
                 # Tapped reply buttons / list items arrive as "interactive" or "button".
                 if msg_type == "interactive":
                     inter = message.get("interactive", {}) or {}
@@ -183,3 +206,46 @@ async def download_media(settings: Settings, media_id: str) -> tuple[bytes, str]
         file = await client.get(info["url"], headers=headers)
         file.raise_for_status()
         return file.content, info.get("mime_type") or file.headers.get("content-type", "application/octet-stream")
+
+
+def send_text_message_sync(settings: Settings, to: str, body: str) -> None:
+    """Same as send_text_message, for code that isn't async (website chat alerts)."""
+    response = httpx.post(
+        f"{GRAPH_API_BASE}/{settings.whatsapp_phone_number_id}/messages",
+        headers={"Authorization": f"Bearer {settings.whatsapp_access_token}", "Content-Type": "application/json"},
+        json={"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": body}},
+        timeout=30.0,
+    )
+    if response.is_error:
+        logger.error("WhatsApp send failed: %s %s", response.status_code, response.text)
+        response.raise_for_status()
+
+
+def _transcribe(settings: Settings, data: bytes, mime: str) -> str | None:
+    from openai import OpenAI
+
+    client = OpenAI(api_key=settings.openai_api_key, timeout=60.0, max_retries=1)
+    ext = "ogg" if "ogg" in mime else ("mp4" if "mp4" in mime else ("mpeg" if "mpeg" in mime else "ogg"))
+    models = [settings.openai_transcribe_model] + [m.strip() for m in settings.openai_transcribe_fallbacks.split(",") if m.strip()]
+    for model in models:
+        try:
+            result = client.audio.transcriptions.create(model=model, file=(f"voice.{ext}", data, mime))
+            text = (getattr(result, "text", "") or "").strip()
+            return text or None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Transcription with %s failed: %s", model, str(exc)[:200])
+    return None
+
+
+async def transcribe_voice_note(settings: Settings, media_id: str) -> str | None:
+    """Download a WhatsApp voice note and turn it into text (None if that isn't possible)."""
+    try:
+        data, mime = await download_media(settings, media_id)
+    except Exception:
+        logger.exception("Could not download voice note %s", media_id)
+        return None
+    if len(data) > 20 * 1024 * 1024:
+        return None
+    import asyncio
+
+    return await asyncio.to_thread(_transcribe, settings, data, mime or "audio/ogg")

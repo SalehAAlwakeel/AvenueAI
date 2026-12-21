@@ -1,12 +1,17 @@
+import asyncio
 import logging
 import re
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai import generate_reply, should_escalate
+from app.ai import generate_reply
 from app.crm import record_inquiry
-from app.intake import handle_intake
+from app.handover import team_alert_text
+from app.intake import handle_intake, tenant_menu_for
+from app.models import Message
 from app.config import Settings, get_settings
 from app.database import (
     SessionLocal,
@@ -19,6 +24,7 @@ from app.whatsapp import (
     send_image_message,
     send_text_message,
     send_video_message,
+    transcribe_voice_note,
     verify_signature,
 )
 
@@ -26,34 +32,56 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def notify_leasing_team(settings: Settings, wa_id: str, name: str | None, handover: dict) -> None:
-    """Tell the leasing team's WhatsApp number that a customer chose a unit.
+_customer_locks: dict[str, asyncio.Lock] = {}
+
+
+def _lock_for(wa_id: str) -> asyncio.Lock:
+    """One message at a time per customer, so quick bursts get answers in order (no overlapping replies)."""
+    lock = _customer_locks.get(wa_id)
+    if lock is None:
+        if len(_customer_locks) > 5000:
+            _customer_locks.clear()
+        lock = _customer_locks[wa_id] = asyncio.Lock()
+    return lock
+
+
+async def notify_leasing_team(settings: Settings, wa_id: str | None, name: str | None, handover: dict,
+                              lead_id: int | None = None, channel: str = "whatsapp") -> None:
+    """Alert the leasing team's WhatsApp number about a handed-over customer.
 
     WhatsApp only delivers this free-text message if the leasing number has
     messaged the business number in the last 24 hours. Either way the lead is
     saved in the CRM and the customer has a direct link to the team."""
     team = re.sub(r"\D", "", settings.handover_phone)
-    if not team or team == re.sub(r"\D", "", wa_id):
+    if not team or (wa_id and team == re.sub(r"\D", "", wa_id)):
         return
-    body = (
-        "🔔 عميل مهتم بالاستئجار\n"
-        f"الاسم: {name or 'غير معروف'}\n"
-        f"الرقم: +{wa_id}\n\n"
-        f"الوحدة:\n{handover.get('unit', '')}\n\n"
-        f"للرد على العميل: https://wa.me/{wa_id}"
-    )
+    body = team_alert_text(settings, channel=channel, name=name, phone=wa_id, handover=handover, lead_id=lead_id)
     try:
         await send_text_message(settings, team, body)
     except Exception:
-        logger.warning("Could not notify leasing team %s about %s (24-hour window?)", team, wa_id)
+        logger.warning("Could not alert the leasing team about %s (24-hour window?)", wa_id)
+
+
+def _idle_hours(db, wa_id: str) -> float | None:
+    last = db.scalar(select(Message.created_at).where(Message.wa_id == wa_id).order_by(Message.created_at.desc()).limit(1))
+    if not last:
+        return None
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return max(0.0, (now - last).total_seconds() / 3600)
 
 
 async def process_incoming_message(settings: Settings, incoming: dict) -> None:
+    async with _lock_for(incoming["wa_id"]):
+        await _process(settings, incoming)
+
+
+async def _process(settings: Settings, incoming: dict) -> None:
     wa_id = incoming["wa_id"]
     text = incoming["text"]
     wa_message_id = incoming.get("wa_message_id")
     is_welcome = incoming.get("event") == "request_welcome"
     media_id = incoming.get("media_id")
+    is_voice = incoming.get("event") == "audio"
 
     if not text and not is_welcome and not media_id:
         return
@@ -61,15 +89,37 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
     db = SessionLocal()
     try:
         conversation = get_or_create_conversation(db, wa_id, incoming.get("customer_name"))
+        idle = _idle_hours(db, wa_id)
+
+        # Voice notes → text, then handled like a typed message.
+        if is_voice and media_id:
+            transcript = await transcribe_voice_note(settings, media_id)
+            if not transcript:
+                if save_message(db, wa_id, "user", "🎤 رسالة صوتية", wa_message_id=wa_message_id) is None:
+                    db.commit()
+                    return
+                lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
+                sorry = ("عذراً، ما قدرت أسمع الرسالة الصوتية 🙏 ممكن تكتب طلبك؟" if lang == "ar"
+                         else "Sorry, I couldn't hear that voice note 🙏 Could you type your request?")
+                save_message(db, wa_id, "assistant", sorry)
+                db.commit()
+                await send_text_message(settings, wa_id, sorry)
+                return
+            text, media_id = transcript, None
+
         # Welcome events have no user-typed body; still persist a marker for history/dedupe.
-        user_text = text if text else ("📷 صورة" if media_id else "السلام عليكم")
+        if is_voice:
+            user_text = f"🎤 {text}"
+        else:
+            user_text = text if text else ("📎 مرفق" if media_id else "السلام عليكم")
         saved = save_message(db, wa_id, "user", user_text, wa_message_id=wa_message_id)
         if saved is None:
             db.commit()
             return
 
         # Welcome menu: language → tenant / renter → ...
-        menu_reply = handle_intake(db, settings, conversation, wa_id, text, media_id=media_id, is_welcome=is_welcome)
+        menu_reply = handle_intake(db, settings, conversation, wa_id, text, media_id=media_id,
+                                   is_welcome=is_welcome, idle_hours=idle)
         if menu_reply is not None:
             save_message(db, wa_id, "assistant", menu_reply.text)
             if conversation.intake_role == "renter":
@@ -86,20 +136,26 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
             db.commit()
             return
 
-        escalate = (not is_welcome) and (
-            should_escalate(user_text, settings) or conversation.status == "human"
-        )
-        if escalate and conversation.status != "human":
-            conversation.status = "human"
-
-        history = get_recent_messages(db, wa_id, limit=20)
-        payload = generate_reply(
-            settings, history[:-1], user_text, conversation, force_escalation=escalate
+        history = get_recent_messages(db, wa_id, limit=24)
+        # The AI call is slow (seconds): run it off the event loop so other customers aren't blocked.
+        payload = await asyncio.to_thread(
+            generate_reply, settings, history[:-1], text, conversation, False, "whatsapp"
         )
 
-        save_message(db, wa_id, "assistant", payload.text)
+        reply_text = payload.text
+        if payload.tenant_switch:
+            menu_text = tenant_menu_for(db, conversation, wa_id)
+            reply_text = f"{reply_text}\n\n{menu_text}".strip() if reply_text else menu_text
+
+        save_message(db, wa_id, "assistant", reply_text)
+        lead = None
+        notes = []
+        if payload.profile_note:
+            notes.append(f"معلومات العميل: {payload.profile_note}")
+        if payload.handover:
+            notes.append("تم التحويل لفريق التأجير" + (f": {payload.handover.get('summary')}" if payload.handover.get("summary") else ""))
         try:
-            record_inquiry(
+            lead = record_inquiry(
                 db,
                 settings,
                 contact_key=wa_id,
@@ -108,29 +164,31 @@ async def process_incoming_message(settings: Settings, incoming: dict) -> None:
                 phone=wa_id,
                 name=incoming.get("customer_name"),
                 conversation=conversation,
-                escalated=bool(getattr(payload, "escalated", False)) or escalate,
+                escalated=bool(payload.escalated),
+                note="\n".join(notes) or None,
             )
+            db.flush()
         except Exception:
             logger.exception("CRM lead update failed for %s", wa_id)
         db.commit()
 
-        for video_url in getattr(payload, "video_urls", None) or []:
+        for video_url in payload.video_urls or []:
             try:
                 await send_video_message(settings, wa_id, video_url)
             except Exception:
                 logger.exception("Failed to send video %s to %s", video_url, wa_id)
 
-        for image_url in payload.image_urls:
+        for image_url in payload.image_urls or []:
             try:
                 await send_image_message(settings, wa_id, image_url)
             except Exception:
                 logger.exception("Failed to send image %s to %s", image_url, wa_id)
 
-        await send_text_message(settings, wa_id, payload.text)
+        await send_text_message(settings, wa_id, reply_text)
 
-        handover = getattr(payload, "handover", None)
-        if handover and settings.handover_phone:
-            await notify_leasing_team(settings, wa_id, incoming.get("customer_name"), handover)
+        if payload.handover and settings.handover_phone:
+            await notify_leasing_team(settings, wa_id, conversation.customer_name or incoming.get("customer_name"),
+                                      payload.handover, lead_id=getattr(lead, "id", None))
     except Exception:
         logger.exception("Failed to process message from %s", wa_id)
         db.rollback()

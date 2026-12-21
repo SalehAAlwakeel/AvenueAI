@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 from app.ai import apply_listing_state
 from app.config import Settings
 from app.crm import find_tenant
+from app.i18n import detect_lang, is_lang_ambiguous
+from app.query_classifier import is_greeting_message
 from app.listings import load_live_listings
 from app.models import Conversation, Tenant, TenantRequest
 from app.reply_layer import ReplyPayload, build_cards_reply, build_ask_district_for_type, reset_flow
@@ -59,6 +61,22 @@ TEXT = {
         "ar": "فضلاً اكتب طلبك نصاً فقط ✍️ وسيتواصل معك فريقنا لاحقاً لأي تفاصيل إضافية.",
         "en": "Please type your request as text only ✍️ Our team will contact you later for any extra details.",
     },
+    "welcome_back": {
+        "ar": "حياك الله من جديد 👋\nكيف نقدر نخدمك؟\n1️⃣ أنا مستأجر حالي لدى بيت المنهاج\n2️⃣ أبحث عن عقار للإيجار",
+        "en": "Welcome back 👋\nHow can we help?\n1️⃣ I'm a current Bait Al-Minhaj tenant\n2️⃣ I'm looking to rent",
+    },
+    "renter_media": {
+        "ar": "وصلني المرفق 👍 فضلاً اكتب طلبك نصاً (أو أرسل رسالة صوتية) وأخدمك مباشرة.",
+        "en": "Got your attachment 👍 Please type your request (or send a voice note) and I'll help right away.",
+    },
+    "logged_pending": {
+        "ar": "شكراً لك 🌟\n✅ تم تسجيل {what} برقم #{id} وسيتواصل معك فريقنا قريباً.\n\nلإضافة بلاغ آخر أرسل 1، لاستفسار آخر أرسل 2، وللقائمة الرئيسية أرسل 0.",
+        "en": "Thank you 🌟\n✅ Your {what} has been logged as #{id} and our team will contact you soon.\n\nSend 1 to report another issue, 2 for another inquiry, or 0 for the main menu.",
+    },
+    "tenant_id_pending": {
+        "ar": "أهلاً بك 🌟 سجّلنا ملاحظتك، وقبل إرسالها للفريق فضلاً اكتب اسمك واسم المبنى ورقم الوحدة.\nمثال: محمد أحمد – العليا أفنيو – مكتب 16",
+        "en": "Welcome 🌟 We've noted your message. Before we send it to the team, please type your name, the building and your unit number.\nExample: Mohammed Ahmed – Olaya Avenue – Office 16",
+    },
     "none_of_type": {
         "ar": "لا توجد حالياً {kind} متاحة. اختر نوعاً آخر:\n1️⃣ معرض\n2️⃣ مكتب\n3️⃣ شقة سكنية",
         "en": "There are no {kind} available right now. Choose another type:\n1️⃣ Showroom\n2️⃣ Office\n3️⃣ Apartment",
@@ -91,6 +109,94 @@ def _choice(text: str, options: dict[str, list[str]]) -> str | None:
         if any(t == w or (len(w) > 2 and w in t) for w in words):
             return key
     return None
+
+
+TENANT_WORDS = [
+    "مستأجر", "مستاجر", "ساكن عندكم", "أسكن عندكم", "اسكن عندكم", "عقدي", "تجديد العقد", "تجديد عقد",
+    "عطل", "خراب", "خربان", "خربانه", "تسريب", "صيانة", "صيانه", "المكيف", "مكيف", "انقطاع", "مكسور",
+    "شقتي", "مكتبي", "معرضي", "محلي", "وحدتي", "دفعة الإيجار", "سداد الإيجار",
+    "tenant", "my lease", "my unit", "my apartment", "my office", "my showroom", "maintenance", "broken",
+    "leak", "not working", "repair", "renewal", "renew my",
+]
+ISSUE_WORDS = [
+    "عطل", "خراب", "خربان", "تسريب", "صيانة", "صيانه", "مكيف", "انقطاع", "مكسور", "ما يشتغل", "مايشتغل",
+    "broken", "leak", "not working", "repair", "maintenance", "a/c", "ac ",
+]
+RENTER_WORDS = [
+    "ايجار", "إيجار", "استئجار", "استأجر", "استاجر", "للإيجار", "للايجار", "متاح", "متوفر", "شاغر", "فاضي",
+    "معرض", "معارض", "محل", "مكتب", "مكاتب", "شقة", "شقه", "شقق", "سكن", "عندكم", "أبحث", "ابحث", "ابي", "أبي", "ابغى", "أبغى",
+    "rent", "lease", "looking", "available", "vacant", "showroom", "shop", "office", "apartment", "flat", "price",
+]
+_TYPE_WORDS = {
+    "showroom": ["showroom", "show room", "shop", "retail", "معرض", "معارض", "محل", "محلات"],
+    "office": ["office", "مكتب", "مكاتب"],
+    "apartment": ["apartment", "flat", "شقة", "شقه", "شقق", "سكن", "سكني", "سكنية"],
+}
+
+
+def _has_any(text: str, words: list[str]) -> bool:
+    t = f" {(text or '').lower()} "
+    return any(w in t for w in words)
+
+
+def _detect_type(text: str) -> str | None:
+    for key, words in _TYPE_WORDS.items():
+        if _has_any(text, words):
+            return key
+    return None
+
+
+def _is_pure_greeting(text: str) -> bool:
+    return is_greeting_message(text) and not _has_any(text, RENTER_WORDS + TENANT_WORDS)
+
+
+def _is_substantive(text: str) -> bool:
+    t = (text or "").strip()
+    return len(t.split()) >= 3 or _has_any(t, RENTER_WORDS + TENANT_WORDS)
+
+
+def _tenant_entry(db: Session, conversation: Conversation, wa_id: str, lang: str, pending: str | None = None) -> ReplyPayload:
+    """Switch to tenant services; a problem the tenant already described is logged without asking twice."""
+    conversation.intake_role = "tenant"
+    tenant = find_tenant(db, wa_id)
+    if pending:
+        category = "maintenance" if _has_any(pending, ISSUE_WORDS) else "inquiry"
+        if tenant:
+            item = _log_request(db, conversation, tenant, wa_id, category, pending)
+            conversation.intake_stage = "tenant_menu"
+            what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
+            return _pay(_tenant_hello(tenant, conversation, lang) + "\n" + TEXT["logged"][lang].format(what=what, id=item.id))
+        conversation.pending_request = pending[:2000]
+        conversation.intake_stage = "tenant_id"
+        return _pay(TEXT["tenant_id_pending"][lang])
+    if tenant:
+        conversation.intake_stage = "tenant_menu"
+        return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
+    conversation.intake_stage = "tenant_id"
+    return _pay(TEXT["tenant_id"][lang])
+
+
+def tenant_menu_for(db: Session, conversation: Conversation, wa_id: str) -> str:
+    """Used when the assistant realises it is talking to an existing tenant."""
+    return _tenant_entry(db, conversation, wa_id, _lang(conversation)).text
+
+
+def _route_free_text(db: Session, conversation: Conversation, wa_id: str, text: str) -> ReplyPayload | None:
+    """Someone wrote a real message instead of picking a menu number: understand it instead of repeating the menu."""
+    if not is_lang_ambiguous(text):
+        conversation.pref_lang = detect_lang(text)
+    lang = _lang(conversation)
+    if _has_any(text, TENANT_WORDS) and not _has_any(text, ["ابي استأجر", "أبي أستأجر", "want to rent", "looking to rent"]):
+        return _tenant_entry(db, conversation, wa_id, lang, pending=text)
+    if _is_substantive(text):
+        conversation.intake_role = "renter"
+        conversation.intake_stage = "done"
+        unit_type = _detect_type(text)
+        if unit_type:
+            conversation.pref_unit_type = unit_type
+        return None  # the assistant answers the message itself
+    conversation.intake_stage = "role"
+    return _pay(TEXT["role"][lang])
 
 
 def _lang(conversation: Conversation) -> str:
@@ -147,14 +253,15 @@ def handle_intake(
     text: str,
     media_id: str | None = None,
     is_welcome: bool = False,
+    idle_hours: float | None = None,
 ) -> ReplyPayload | None:
-    """Return the menu reply, or None to let the normal assistant answer (renters after choosing a type)."""
+    """Return the menu reply, or None to let the assistant answer (renters, and anyone who wrote a real question)."""
     stage = conversation.intake_stage
     t = _norm(text)
 
-    # Back to the start
-    if is_welcome or stage is None or (t in MENU_WORDS and not media_id):
-        if stage is None or is_welcome or conversation.pref_lang not in {"ar", "en"}:
+    # Explicit "menu" / "0", or the WhatsApp welcome event
+    if is_welcome or (t in MENU_WORDS and not media_id):
+        if is_welcome or stage is None or conversation.pref_lang not in {"ar", "en"}:
             conversation.intake_stage = "lang"
             return _pay(TEXT["lang"])
         conversation.intake_stage = "role"
@@ -163,33 +270,41 @@ def handle_intake(
         reset_flow(conversation)
         return _pay(TEXT["role"][_lang(conversation)])
 
+    # First message ever
+    if stage is None:
+        if media_id and not t:
+            conversation.intake_stage = "lang"
+            return _pay(TEXT["lang"])
+        if _is_pure_greeting(text) or not _is_substantive(text):
+            conversation.intake_stage = "lang"
+            return _pay(TEXT["lang"])
+        return _route_free_text(db, conversation, wa_id, text)
+
     if stage == "lang":
         choice = _choice(text, {"ar": ["1", "ar", "arabic", "عربي", "العربية", "عربية"], "en": ["2", "en", "english", "انجليزي", "إنجليزي", "الانجليزية"]})
-        if not choice:
+        if choice:
+            conversation.pref_lang = choice
+            conversation.intake_stage = "role"
+            return _pay(TEXT["role"][choice])
+        if not t or _is_pure_greeting(text) or not _is_substantive(text):
             return _pay(TEXT["lang"])
-        conversation.pref_lang = choice
-        conversation.intake_stage = "role"
-        return _pay(TEXT["role"][choice])
+        return _route_free_text(db, conversation, wa_id, text)
 
     lang = _lang(conversation)
 
     if stage == "role":
-        choice = _choice(text, {
-            "tenant": ["1", "tenant", "مستأجر", "مستاجر", "ساكن"],
-            "renter": ["2", "rent", "looking", "renting", "ابحث", "أبحث", "إيجار", "ايجار", "استئجار", "استأجر"],
-        })
-        if not choice:
-            return _pay(TEXT["role"][lang])
-        conversation.intake_role = choice
-        if choice == "renter":
+        if t == "1" or (len(t.split()) <= 2 and _choice(text, {"tenant": ["tenant", "مستأجر", "مستاجر", "ساكن"]})):
+            conversation.intake_role = "tenant"
+            return _tenant_entry(db, conversation, wa_id, lang)
+        if t == "2" or (len(t.split()) <= 2 and _choice(text, {"renter": ["rent", "looking", "renting", "ابحث", "أبحث", "إيجار", "ايجار", "استئجار", "استأجر"]})):
+            conversation.intake_role = "renter"
             conversation.intake_stage = "rent_type"
             return _pay(TEXT["rent_type"][lang])
-        tenant = find_tenant(db, wa_id)
-        if tenant:
-            conversation.intake_stage = "tenant_menu"
-            return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
-        conversation.intake_stage = "tenant_id"
-        return _pay(TEXT["tenant_id"][lang])
+        if media_id and not t:
+            return _pay(TEXT["role"][lang])
+        if _is_pure_greeting(text) or not _is_substantive(text):
+            return _pay(TEXT["role"][lang])
+        return _route_free_text(db, conversation, wa_id, text)
 
     if stage == "rent_type":
         choice = _choice(text, {
@@ -197,15 +312,34 @@ def handle_intake(
             "office": ["2", "office", "مكتب", "مكاتب"],
             "apartment": ["3", "apartment", "flat", "شقة", "شقه", "شقق", "سكن", "سكني"],
         })
-        if not choice:
+        if choice and len(t.split()) <= 2:
+            conversation.intake_stage = "done"
+            return _show_type(settings, conversation, choice, lang)
+        if media_id and not t:
             return _pay(TEXT["rent_type"][lang])
-        conversation.intake_stage = "done"
-        return _show_type(settings, conversation, choice, lang)
+        if choice or _is_substantive(text):
+            # e.g. "مكتب في العليا بحدود 150 ألف" — let the assistant answer the whole request
+            conversation.intake_stage = "done"
+            conversation.intake_role = "renter"
+            if choice:
+                conversation.pref_unit_type = choice
+            return None
+        return _pay(TEXT["rent_type"][lang])
 
     if stage == "tenant_id":
         if not t and not media_id:
             return _pay(TEXT["tenant_id"][lang])
+        if media_id and not t:
+            return _pay(TEXT["text_only"][lang])
         conversation.tenant_note = (text or "").strip()[:500]
+        pending = conversation.pending_request
+        if pending:
+            conversation.pending_request = None
+            category = "maintenance" if _has_any(pending, ISSUE_WORDS) else "inquiry"
+            item = _log_request(db, conversation, None, wa_id, category, pending)
+            conversation.intake_stage = "tenant_menu"
+            what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
+            return _pay(TEXT["logged_pending"][lang].format(what=what, id=item.id))
         conversation.intake_stage = "tenant_menu"
         return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(None, conversation, lang)))
 
@@ -220,11 +354,15 @@ def handle_intake(
         if t in {"2"}:
             conversation.intake_stage = "tenant_inquiry"
             return _pay(TEXT["tenant_inquiry"][lang])
-        if not t and not media_id:
+        if not t:
             return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
-        # Free text from a tenant = an inquiry, saved straight away.
-        item = _log_request(db, conversation, tenant, wa_id, "inquiry", text)
-        return _pay(TEXT["logged"][lang].format(what="استفسارك" if lang == "ar" else "inquiry", id=item.id))
+        if _is_pure_greeting(text):
+            return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
+        # Free text from a tenant = a report or inquiry, saved straight away.
+        category = "maintenance" if _has_any(text, ISSUE_WORDS) else "inquiry"
+        item = _log_request(db, conversation, tenant, wa_id, category, text)
+        what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
+        return _pay(TEXT["logged"][lang].format(what=what, id=item.id))
 
     if stage in {"tenant_issue", "tenant_inquiry"}:
         if media_id and not t:
@@ -237,5 +375,14 @@ def handle_intake(
         what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
         return _pay(TEXT["logged"][lang].format(what=what, id=item.id))
 
-    # stage == "done": renters continue with the normal assistant
+    # stage == "done": renters talk to the assistant
+    if media_id and not t:
+        return _pay(TEXT["renter_media"][lang])
+    if idle_hours is not None and idle_hours >= 12 and _is_pure_greeting(text):
+        conversation.intake_stage = "role"
+        conversation.intake_role = None
+        apply_listing_state(conversation, None)
+        reset_flow(conversation)
+        conversation.chosen_listing_id = None
+        return _pay(TEXT["welcome_back"][lang])
     return None

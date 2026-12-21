@@ -75,7 +75,8 @@ def init_db() -> None:
     _migrate_conversation_columns()
     _add_missing_columns(
         "conversations",
-        {"intake_stage": "VARCHAR(16)", "intake_role": "VARCHAR(8)", "tenant_note": "TEXT"},
+        {"intake_stage": "VARCHAR(16)", "intake_role": "VARCHAR(8)", "tenant_note": "TEXT",
+         "chosen_listing_id": "VARCHAR(32)", "contact_phone": "VARCHAR(32)", "pending_request": "TEXT"},
     )
     _add_missing_columns("tenant_requests", {"media_ids": "TEXT", "tenant_note": "TEXT"})
 
@@ -119,10 +120,11 @@ def save_message(
 
 
 def get_recent_messages(db: Session, wa_id: str, limit: int = 20) -> list[Message]:
+    db.flush()  # include the message just saved (the session doesn't autoflush)
     stmt = (
         select(Message)
         .where(Message.wa_id == wa_id)
-        .order_by(Message.created_at.desc())
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(limit)
     )
     rows = list(db.scalars(stmt))

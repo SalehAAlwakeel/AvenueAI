@@ -173,8 +173,7 @@ Rules:
                     ),
                 },
             ],
-            temperature=0.1,
-            max_tokens=250,
+            max_completion_tokens=250,
             response_format={"type": "json_object"},
         )
         raw = response.choices[0].message.content or "{}"
@@ -241,8 +240,7 @@ def generate_conversational_reply(
     response = client.chat.completions.create(
         model=settings.openai_chat_model,
         messages=messages,
-        temperature=0.5,
-        max_tokens=500,
+        max_completion_tokens=500,
     )
     content = response.choices[0].message.content
     if content:

@@ -249,6 +249,10 @@ class ReplyPayload:
     escalated: bool = False
     # Set when the customer chose a unit and is handed over to the leasing team.
     handover: dict | None = None
+    # The person turned out to be an existing tenant → send the tenant menu.
+    tenant_switch: bool = False
+    # What the assistant learnt about the customer this turn (for CRM notes).
+    profile_note: str | None = None
 
     def __post_init__(self):
         if self.image_urls is None:
@@ -377,13 +381,14 @@ def format_unit_card(row: dict, lang: str = "ar") -> str:
             parts.append(f"{bathrooms} دورات مياه")
         if floor:
             parts.append(floor)
-        detail = " · ".join(parts) if parts else "—"
+        detail = " · ".join(parts)
     else:
         area = _safe_int(row.get("area_sqm"))
-        fit_out = row.get("fit_out") or "—"
-        detail = f"{area} م² · {fit_out}" if area is not None else f"— · {fit_out}"
+        detail = " · ".join(p for p in [f"{area} م²" if area is not None else None, row.get("fit_out")] if p)
 
-    return f"{header}\n{detail}\n{format_price_line(row)}"
+    note = str(row.get("description_ar") or "").strip()
+    lines = [header, detail, note if note and len(note) <= 80 else None, format_price_line(row)]
+    return "\n".join(line for line in lines if line)
 
 
 def _format_unit_card_en(row: dict) -> str:
@@ -404,13 +409,13 @@ def _format_unit_card_en(row: dict) -> str:
             parts.append(f"{bathrooms} bath")
         if floor:
             parts.append(floor)
-        detail = " · ".join(parts) if parts else "—"
+        detail = " · ".join(parts)
     else:
         area = _safe_int(row.get("area_sqm"))
-        fit_out = fit_out_en(row.get("fit_out")) or "—"
-        detail = f"{area} sqm · {fit_out}" if area is not None else f"— · {fit_out}"
+        detail = " · ".join(p for p in [f"{area} sqm" if area is not None else None, fit_out_en(row.get("fit_out"))] if p)
 
-    return f"{header}\n{detail}\n{_format_price_line_en(row)}"
+    lines = [header, detail, _format_price_line_en(row)]
+    return "\n".join(line for line in lines if line)
 
 
 def build_ask_district_prompt(listings: list[dict], criteria=None, lang: str = "ar") -> str:
@@ -689,7 +694,8 @@ def handle_unit_followup(settings, text: str, conversation: Conversation) -> Rep
         video_urls=video_urls,
         image_urls=image_urls,
         escalated=True,
-        handover={"listing_id": str(row["id"]), "unit": format_unit_card(row, "ar")},
+        handover={"listing_ids": [str(row["id"])], "units": [format_unit_card(row, "ar")],
+                  "reason": "wants_to_rent", "summary": ""},
     )
 
 

@@ -301,7 +301,7 @@ def test_choosing_a_unit_hands_over_to_leasing_team(settings: Settings, conversa
     payload = handle_unit_followup(settings, "نعم عن الأولى", conversation)
     assert payload is not None
     assert payload.escalated is True
-    assert payload.handover and payload.handover["listing_id"] == state.match_ids[0]
+    assert payload.handover and payload.handover["listing_ids"] == [state.match_ids[0]]
     assert HANDOVER_LINK in payload.text
     assert "فريق التأجير" in payload.text
     assert settings.ceo_phone not in payload.text
@@ -316,7 +316,7 @@ def test_choosing_by_number_hands_over(settings: Settings, conversation: Convers
         conversation.listing_offset = state.offset
         payload = handle_unit_followup(settings, choice, conversation)
         assert payload is not None, choice
-        assert payload.handover["listing_id"] == state.match_ids[1], choice
+        assert payload.handover["listing_ids"] == [state.match_ids[1]], choice
         assert HANDOVER_LINK in payload.text
 
 

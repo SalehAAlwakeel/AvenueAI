@@ -126,7 +126,7 @@ def record_inquiry(
         lead.escalated = True
     if interest:
         lead.interest_unit = interest.strip()[:128]
-    if note:
+    if note and note.strip() and note.strip() not in (lead.notes or ""):
         stamp = datetime.now(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M")
         lead.notes = ((lead.notes + "\n") if lead.notes else "") + f"[{stamp}] {note.strip()}"
 
@@ -136,9 +136,15 @@ def record_inquiry(
             lead.interest_type = conversation.pref_unit_type
         if conversation.pref_district_en:
             lead.interest_district = conversation.pref_district_en
+        if not lead.phone and getattr(conversation, "contact_phone", None):
+            lead.phone = normalize_phone(conversation.contact_phone)
+        if conversation.customer_name and not lead.name:
+            lead.name = conversation.customer_name[:255]
         ids = [i for i in (conversation.listing_match_ids or "").split(",") if i]
-        if ids:
-            row = _listing_by_id(settings, ids[0])
+        chosen = getattr(conversation, "chosen_listing_id", None)
+        pick = chosen or (ids[0] if len(ids) == 1 else None)
+        if pick:
+            row = _listing_by_id(settings, pick)
             if row:
                 lead.interest_listing_id = str(row.get("id"))
                 lead.interest_building = row.get("building_ar") or row.get("building_en")
@@ -224,7 +230,6 @@ def tenant_reply(settings: Settings, history: list[Message], text: str, tenant: 
             resp = client.chat.completions.create(
                 model=settings.openai_model,
                 messages=msgs,
-                temperature=0.3,
                 response_format={"type": "json_object"},
             )
             data = json.loads(resp.choices[0].message.content or "{}")

@@ -1,3 +1,5 @@
+import logging
+
 from app.config import Settings
 from app.i18n import resolve_lang
 from app.models import Conversation, Message
@@ -11,6 +13,8 @@ from app.reply_layer import (
 )
 from app.smart_router import analyze_message, generate_conversational_reply
 
+logger = logging.getLogger(__name__)
+
 HANDOFF_KEYWORDS = [
     "negotiat", "discount", "تفاوض", "خصم",
     "complaint", "شكوى",
@@ -19,8 +23,8 @@ HANDOFF_KEYWORDS = [
 ]
 
 _ESCALATION_MSG = {
-    "ar": "شكراً لصبرك. سيتواصل معك أحد أعضاء فريقنا قريباً عبر واتساب.\nللتواصل المباشر: {phone}",
-    "en": "Thanks for your patience. One of our team members will reach out to you shortly on WhatsApp.\nDirect contact: {phone}",
+    "ar": "شكراً لك. حوّلنا طلبك لفريق التأجير وسيتواصلون معك قريباً.\nللتواصل المباشر على واتساب: {link}",
+    "en": "Thank you. We've passed your request to our leasing team and they'll contact you shortly.\nWhatsApp them directly: {link}",
 }
 
 FLOW_STAGES = {"type", "district", "detail"}
@@ -35,9 +39,11 @@ def should_escalate(text: str, settings: Settings) -> bool:
 
 def _escalation_reply(settings: Settings, user_message: str, conversation: Conversation | None = None) -> ReplyPayload:
     lang = resolve_lang(user_message, conversation)
+    digits = "".join(ch for ch in settings.handover_phone if ch.isdigit())
     return ReplyPayload(
-        text=_ESCALATION_MSG[lang].format(phone=settings.agent_phone),
+        text=_ESCALATION_MSG[lang].format(link=f"https://wa.me/{digits}"),
         escalated=True,
+        handover={"listing_ids": [], "units": [], "reason": "asked_for_person", "summary": user_message[:300]},
     )
 
 
@@ -53,6 +59,26 @@ def apply_listing_state(conversation: Conversation, state: ListingReplyState | N
 
 
 def generate_reply(
+    settings: Settings,
+    history: list[Message],
+    user_message: str,
+    conversation: Conversation,
+    force_escalation: bool = False,
+    channel: str = "whatsapp",
+) -> ReplyPayload:
+    """Answer a renter. The AI agent is the brain; the older rule-based flow answers if the AI is unreachable."""
+    if settings.agent_enabled:
+        from app.agent import run_agent
+
+        try:
+            return run_agent(settings, history, user_message, conversation, channel=channel)
+        except Exception:
+            logger.exception("AI agent failed; answering with the rule-based assistant")
+            force_escalation = force_escalation or should_escalate(user_message, settings)
+    return legacy_generate_reply(settings, history, user_message, conversation, force_escalation)
+
+
+def legacy_generate_reply(
     settings: Settings,
     history: list[Message],
     user_message: str,
