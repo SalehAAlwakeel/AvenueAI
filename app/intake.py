@@ -61,6 +61,10 @@ TEXT = {
         "ar": "فضلاً اكتب طلبك نصاً فقط ✍️ وسيتواصل معك فريقنا لاحقاً لأي تفاصيل إضافية.",
         "en": "Please type your request as text only ✍️ Our team will contact you later for any extra details.",
     },
+    "tenant_id_again": {
+        "ar": "حتى نوصل طلبك للفريق، فضلاً اكتب اسمك واسم المبنى ورقم الوحدة في رسالة واحدة ✍️\nمثال: محمد أحمد – العليا أفنيو – مكتب 16\n(للقائمة الرئيسية أرسل 0)",
+        "en": "So we can pass your request to the team, please type your name, the building and your unit number in one message ✍️\nExample: Mohammed Ahmed – Olaya Avenue – Office 16\n(Send 0 for the main menu)",
+    },
     "welcome_back": {
         "ar": "حياك الله من جديد 👋\nكيف نقدر نخدمك؟\n1️⃣ أنا مستأجر حالي لدى بيت المنهاج\n2️⃣ أبحث عن عقار للإيجار",
         "en": "Welcome back 👋\nHow can we help?\n1️⃣ I'm a current Bait Al-Minhaj tenant\n2️⃣ I'm looking to rent",
@@ -115,11 +119,13 @@ TENANT_WORDS = [
     "مستأجر", "مستاجر", "ساكن عندكم", "أسكن عندكم", "اسكن عندكم", "عقدي", "تجديد العقد", "تجديد عقد",
     "عطل", "خراب", "خربان", "خربانه", "تسريب", "صيانة", "صيانه", "المكيف", "مكيف", "انقطاع", "مكسور",
     "شقتي", "مكتبي", "معرضي", "محلي", "وحدتي", "دفعة الإيجار", "سداد الإيجار",
+    "ابلغ عن", "أبلغ عن", "ابلاغ", "إبلاغ", "بلاغ", "مشكلة في", "مشكله في", "عندي مشكلة", "عندي مشكله",
+    "report a problem", "report an issue", "report a fault", "i have a problem", "i have an issue",
     "tenant", "my lease", "my unit", "my apartment", "my office", "my showroom", "maintenance", "broken",
     "leak", "not working", "repair", "renewal", "renew my",
 ]
 ISSUE_WORDS = [
-    "عطل", "خراب", "خربان", "تسريب", "صيانة", "صيانه", "مكيف", "انقطاع", "مكسور", "ما يشتغل", "مايشتغل",
+    "مشكلة", "مشكله", "عطل", "خراب", "خربان", "تسريب", "صيانة", "صيانه", "مكيف", "انقطاع", "مكسور", "ما يشتغل", "مايشتغل",
     "broken", "leak", "not working", "repair", "maintenance", "a/c", "ac ",
 ]
 RENTER_WORDS = [
@@ -331,6 +337,9 @@ def handle_intake(
             return _pay(TEXT["tenant_id"][lang])
         if media_id and not t:
             return _pay(TEXT["text_only"][lang])
+        if t.isdigit() or len(t) < 4 or len(t.split()) < 2:
+            # "1", "ok"… is not a name + building + unit
+            return _pay(TEXT["tenant_id_again"][lang])
         conversation.tenant_note = (text or "").strip()[:500]
         pending = conversation.pending_request
         if pending:

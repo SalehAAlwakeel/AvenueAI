@@ -132,7 +132,7 @@ def analyze_message(
     if not settings.smart_ai_enabled:
         return _rule_based_analysis(user_message, conversation)
 
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = OpenAI(api_key=settings.openai_api_key, timeout=20.0, max_retries=1)
     inventory = build_inventory_context(settings)
     awaiting = "yes" if conversation.awaiting_district else "no"
 
@@ -202,7 +202,7 @@ def generate_conversational_reply(
     user_message: str,
     conversation: Conversation,
 ) -> str:
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = OpenAI(api_key=settings.openai_api_key, timeout=20.0, max_retries=1)
     from app.prompts import build_system_prompt
 
     lang = resolve_lang(user_message, conversation)

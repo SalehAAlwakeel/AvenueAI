@@ -211,7 +211,7 @@ def tenant_reply(settings: Settings, history: list[Message], text: str, tenant: 
     first = (tenant.name or "").split(" ")[0]
     if settings.smart_ai_enabled:
         try:
-            client = OpenAI(api_key=settings.openai_api_key)
+            client = OpenAI(api_key=settings.openai_api_key, timeout=20.0, max_retries=1)
             system = _TENANT_SYSTEM.format(
                 business=settings.business_name,
                 name=tenant.name or "-",

@@ -87,9 +87,12 @@ async def _process(settings: Settings, incoming: dict) -> None:
         return
 
     db = SessionLocal()
+    sent_reply = False
     try:
         conversation = get_or_create_conversation(db, wa_id, incoming.get("customer_name"))
         idle = _idle_hours(db, wa_id)
+        logger.info("WA in %s stage=%s role=%s event=%s text=%r", wa_id, conversation.intake_stage,
+                    conversation.intake_role, incoming.get("event"), (text or "")[:60])
 
         # Voice notes → text, then handled like a typed message.
         if is_voice and media_id:
@@ -131,6 +134,8 @@ async def _process(settings: Settings, incoming: dict) -> None:
                     logger.exception("CRM lead update failed for %s", wa_id)
             db.commit()
             await send_text_message(settings, wa_id, menu_reply.text)
+            sent_reply = True
+            logger.info("WA out %s menu stage=%s", wa_id, conversation.intake_stage)
             return
         if media_id and not text:
             db.commit()
@@ -185,15 +190,33 @@ async def _process(settings: Settings, incoming: dict) -> None:
                 logger.exception("Failed to send image %s to %s", image_url, wa_id)
 
         await send_text_message(settings, wa_id, reply_text)
+        sent_reply = True
+        logger.info("WA out %s ai handover=%s tools=%s", wa_id, bool(payload.handover), "tenant" if payload.tenant_switch else "")
 
         if payload.handover and settings.handover_phone:
             await notify_leasing_team(settings, wa_id, conversation.customer_name or incoming.get("customer_name"),
                                       payload.handover, lead_id=getattr(lead, "id", None))
     except Exception:
-        logger.exception("Failed to process message from %s", wa_id)
+        logger.exception("Failed to process message from %s (text=%r)", wa_id, (text or "")[:80])
         db.rollback()
+        if not sent_reply:
+            await _send_apology(settings, wa_id)
     finally:
         db.close()
+
+
+async def _send_apology(settings: Settings, wa_id: str) -> None:
+    """Something broke: never leave the customer without an answer."""
+    digits = re.sub(r"\D", "", settings.handover_phone)
+    text = (
+        "عذراً، حدث خلل بسيط ولم أتمكن من معالجة رسالتك 🙏 فضلاً أعد إرسالها، أو أرسل 0 للقائمة الرئيسية.\n"
+        f"وللتواصل مع فريقنا مباشرة: https://wa.me/{digits}\n\n"
+        "Sorry, something went wrong. Please send your message again, or 0 for the main menu."
+    )
+    try:
+        await send_text_message(settings, wa_id, text)
+    except Exception:
+        logger.exception("Could not send the apology to %s", wa_id)
 
 
 @router.get("/webhook/whatsapp")

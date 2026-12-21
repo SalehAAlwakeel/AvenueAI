@@ -404,3 +404,44 @@ def test_website_handover_alerts_team_and_saves_phone(client, settings, use_ai, 
     lead = db.query(Lead).filter_by(contact_key="web:webtest12345").one()
     assert lead.phone == "966551234567" and lead.interest_listing_id == "BM-OFF-003" and lead.escalated
     db.close()
+
+
+def test_units_typed_by_the_ai_are_not_shown_twice(settings, use_ai):
+    # What the live model did: typed the offices out AND called show_units.
+    use_ai(FakeAI([
+        {"tools": [("show_units", {"unit_ids": ["BM-OFF-002", "BM-OFF-001"]})]},
+        {"text": "وعليكم السلام! حياك الله. لدينا مكاتب في العليا:\n\nمكتب رقم 16 - الدور الرابع  \nالعليا افنيو، العليا  \n"
+                 "المساحة: 170 متر مربع  \nالإيجار السنوي 178,500 ريال، لا يشمل رسوم التأجير والخدمات. \n\n"
+                 "مكتب رقم 13 - الدور الثالث  \nالعليا افنيو، العليا  \nالإيجار السنوي 192,100 ريال\n\n**أي من هذه المكاتب يناسبك؟**"},
+    ]))
+    p = run_agent(settings, [], "السلام عليكم، عندكم مكاتب في العليا؟", _conv())
+    assert p.text.count("مكتب رقم 16") == 1 and p.text.count("مكتب رقم 13") == 1
+    assert p.text.startswith("وعليكم السلام! حياك الله. لدينا مكاتب في العليا:\n\n🏢 مكتب رقم 16")
+    assert p.text.endswith("*أي من هذه المكاتب يناسبك؟*") and "  \n" not in p.text
+
+
+def test_tenant_typing_1_instead_of_name_is_asked_again(client, settings, use_ai, sends):
+    wa = "966511110010"
+    for t in ["مرحبا", "1", "1"]:
+        _wa_post(client, wa, t)
+    _wa_post(client, wa, "1")
+    assert "في رسالة واحدة" in sends[-1][1]
+    _wa_post(client, wa, "ريم – ندى أفنيو – شقة 6")
+    assert "الإبلاغ عن عطل" in sends[-1][1]
+    _wa_post(client, wa, "1")
+    assert "وصفاً مختصراً" in sends[-1][1]
+
+
+def test_report_a_problem_first_message_goes_to_tenant_services(client, settings, use_ai, sends):
+    fake = use_ai(FakeAI([]))
+    _wa_post(client, "966511110011", "ابي ابلغ عن مشكلة في الكهرباء")
+    assert "سجّلنا ملاحظتك" in sends[-1][1] and not fake.calls
+
+
+def test_any_crash_still_gets_a_reply(client, settings, monkeypatch, sends):
+    def boom(*a, **k):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(webhook, "handle_intake", boom)
+    _wa_post(client, "966511110012", "مرحبا")
+    assert "حدث خلل بسيط" in sends[-1][1] and sends[-1][0] == "966511110012"

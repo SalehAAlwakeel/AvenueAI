@@ -75,7 +75,18 @@ def generate_reply(
         except Exception:
             logger.exception("AI agent failed; answering with the rule-based assistant")
             force_escalation = force_escalation or should_escalate(user_message, settings)
-    return legacy_generate_reply(settings, history, user_message, conversation, force_escalation)
+    try:
+        return legacy_generate_reply(settings, history, user_message, conversation, force_escalation)
+    except Exception:
+        logger.exception("Rule-based assistant failed too; sending the safe reply")
+        lang = resolve_lang(user_message, conversation)
+        digits = "".join(ch for ch in settings.handover_phone if ch.isdigit())
+        text = (
+            f"حياك الله! يسعد فريق التأجير بخدمتك مباشرة على واتساب: https://wa.me/{digits}\nأو أرسل 0 للقائمة الرئيسية."
+            if lang == "ar" else
+            f"Happy to help! Our leasing team can assist you directly on WhatsApp: https://wa.me/{digits}\nOr send 0 for the main menu."
+        )
+        return ReplyPayload(text=text)
 
 
 def legacy_generate_reply(

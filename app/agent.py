@@ -23,13 +23,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
 from openai import OpenAI
 
 from app.config import Settings
-from app.i18n import detect_lang, is_lang_ambiguous
+from app.i18n import detect_lang, is_lang_ambiguous, unit_label_en
 from app.listings import load_bot_rules, load_live_listings
 from app.models import Conversation, Message
 from app.reply_layer import ReplyPayload, format_unit_card
@@ -37,6 +38,7 @@ from app.reply_layer import ReplyPayload, format_unit_card
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 6
+TURN_TIME_LIMIT = 45  # seconds
 MAX_CARDS_PER_REPLY = 5
 HISTORY_MESSAGES = 24
 UNITS_PLACEHOLDER = "[UNITS]"
@@ -549,6 +551,8 @@ HARD RULES
   Use only the inventory below and tool results. If unknown, say the leasing team will confirm (and offer hand-over).
 - Never type unit cards or prices for a list of units yourself — use show_units (you may mention one unit's price
   in a sentence, exactly as in the data with its qualifier).
+- When you call show_units, do NOT describe those units in your text. Your text is only: one short intro line,
+  then {UNITS_PLACEHOLDER}, then one short question. Example: "حياك الله! هذي المكاتب المتاحة في العليا:\n{UNITS_PLACEHOLDER}\nأي واحد يناسبك؟"
 - Never negotiate, promise discounts or accept offers. Never quote a bare price without its terms.
 - Never write phone numbers or wa.me links for the leasing team — the system adds them on hand-over.
 - WhatsApp style: short lines, no markdown headers or tables, at most one question per message.
@@ -583,14 +587,17 @@ def _model_list(settings: Settings) -> list[str]:
 
 
 def _is_model_problem(exc: Exception) -> bool:
-    text = str(exc).lower()
-    return any(k in text for k in ("model", "does not exist", "not found", "not supported", "unsupported", "access"))
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(k in text for k in ("model", "does not exist", "not found", "not supported", "unsupported", "access",
+                                   "timeout", "timed out", "overloaded", "rate limit", "ratelimit", "503", "502", "529"))
 
 
-def _create(client, settings: Settings, messages: list[dict], tools: list[dict]):
+def _create(client, settings: Settings, messages: list[dict], tools: list[dict], deadline: float | None = None):
     """Try the configured model, then the fallbacks; adapt to parameter differences between model families."""
     last_exc: Exception | None = None
     for model in _model_list(settings):
+        if deadline is not None and last_exc is not None and time.monotonic() > deadline:
+            break  # out of time: let the caller answer with the backup
         for token_param in ("max_completion_tokens", "max_tokens"):
             try:
                 return client.chat.completions.create(
@@ -646,8 +653,41 @@ HANDOVER_BLOCK = {
 }
 
 
+def _strip_typed_units(text: str, cards: list[dict]) -> str:
+    """If the AI also typed out units that are shown as cards, drop its version (the cards are exact)."""
+    if not cards or UNITS_PLACEHOLDER in text:
+        return text
+    keys: set[str] = set()
+    for row in cards:
+        unit_ar = str(row.get("unit_ar") or "").split(" - ")[0].strip()
+        if unit_ar:
+            keys.add(unit_ar)
+        keys.add(unit_label_en(row).split(" - ")[0].strip())
+        rent = _int(row.get("rent_annual"))
+        if rent:
+            keys.add(f"{rent:,}")
+    paragraphs = re.split(r"\n\s*\n", text)
+    kept, placed = [], False
+    for para in paragraphs:
+        if any(k and k in para for k in keys):
+            if not placed:
+                kept.append(UNITS_PLACEHOLDER)
+                placed = True
+            continue
+        kept.append(para)
+    return "\n\n".join(kept)
+
+
+def _whatsapp_style(text: str) -> str:
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)          # markdown bold → WhatsApp bold
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)        # no markdown headers
+    text = re.sub(r"[ \t]+$", "", text, flags=re.M)            # trailing spaces
+    return text
+
+
 def _assemble(text: str, state: TurnState, settings: Settings) -> str:
-    text = (text or "").strip()
+    text = _whatsapp_style((text or "").strip())
+    text = _strip_typed_units(text, state.cards)
     # The code owns links/phone numbers for the hand-over.
     text = re.sub(r"https?://wa\.me/\S+", "", text).strip()
     cards = "\n\n".join(format_unit_card(r, state.lang) for r in state.cards)
@@ -693,7 +733,8 @@ def run_agent(
     lang = _reply_lang(user_message, conversation)
     state = TurnState(lang=lang, channel=channel)
     runner = ToolRunner(settings, conversation, state)
-    client = client or OpenAI(api_key=settings.openai_api_key, timeout=45.0, max_retries=1)
+    client = client or OpenAI(api_key=settings.openai_api_key, timeout=30.0, max_retries=0)
+    started = time.monotonic()
 
     messages: list[dict] = [{"role": "system", "content": build_system_prompt(settings, conversation, lang, channel, runner.listings)}]
     messages += _history_messages(history)
@@ -701,7 +742,9 @@ def run_agent(
 
     final_text = ""
     for _ in range(MAX_TOOL_ROUNDS):
-        response = _create(client, settings, messages, TOOLS)
+        if time.monotonic() - started > TURN_TIME_LIMIT and (state.cards or state.handover or state.tenant_switch):
+            break  # enough done this turn; answer now rather than keep the customer waiting
+        response = _create(client, settings, messages, TOOLS, deadline=started + 70)
         msg = response.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None) or []
         if not tool_calls:
