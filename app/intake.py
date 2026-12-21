@@ -78,8 +78,8 @@ TEXT = {
         "en": "Thank you 🌟\n✅ Your {what} has been logged as #{id} and our team will contact you soon.\n\nSend 1 to report another issue, 2 for another inquiry, or 0 for the main menu.",
     },
     "tenant_id_pending": {
-        "ar": "أهلاً بك 🌟 سجّلنا ملاحظتك، وقبل إرسالها للفريق فضلاً اكتب اسمك واسم المبنى ورقم الوحدة.\nمثال: محمد أحمد – العليا أفنيو – مكتب 16",
-        "en": "Welcome 🌟 We've noted your message. Before we send it to the team, please type your name, the building and your unit number.\nExample: Mohammed Ahmed – Olaya Avenue – Office 16",
+        "ar": "أهلاً بك 🌟 سجّلنا ملاحظتك برقم #{id} ✅\nوحتى يتواصل معك الفريق بسرعة، فضلاً اكتب اسمك واسم المبنى ورقم الوحدة.\nمثال: محمد أحمد – العليا أفنيو – مكتب 16",
+        "en": "Welcome 🌟 We've logged your message as #{id} ✅\nSo the team can reach you quickly, please type your name, the building and your unit number.\nExample: Mohammed Ahmed – Olaya Avenue – Office 16",
     },
     "none_of_type": {
         "ar": "لا توجد حالياً {kind} متاحة. اختر نوعاً آخر:\n1️⃣ معرض\n2️⃣ مكتب\n3️⃣ شقة سكنية",
@@ -118,6 +118,7 @@ def _choice(text: str, options: dict[str, list[str]]) -> str | None:
 TENANT_WORDS = [
     "مستأجر", "مستاجر", "ساكن عندكم", "أسكن عندكم", "اسكن عندكم", "عقدي", "تجديد العقد", "تجديد عقد",
     "عطل", "خراب", "خربان", "خربانه", "تسريب", "صيانة", "صيانه", "المكيف", "مكيف", "انقطاع", "مكسور",
+    "مقطوع", "مقطوعة", "مقطوعه", "معطل", "معطلة", "خربت",
     "شقتي", "مكتبي", "معرضي", "محلي", "وحدتي", "دفعة الإيجار", "سداد الإيجار",
     "ابلغ عن", "أبلغ عن", "ابلاغ", "إبلاغ", "بلاغ", "مشكلة في", "مشكله في", "عندي مشكلة", "عندي مشكله",
     "report a problem", "report an issue", "report a fault", "i have a problem", "i have an issue",
@@ -125,6 +126,9 @@ TENANT_WORDS = [
     "leak", "not working", "repair", "renewal", "renew my",
 ]
 ISSUE_WORDS = [
+    "مقطوع", "مقطوعة", "مقطوعه", "معطل", "معطلة", "خربت", "خرب", "طافي", "طافية", "يسرب", "تسرب", "تهريب",
+    "الكهرباء", "كهرباء", "الماء", "المياه", "مويه", "موية", "المكيف", "التكييف", "الباب", "القفل", "المصعد", "الإنارة", "الانارة",
+    "power", "electric", "water", "door", "lock", "elevator", "lift", "air condition", "a/c", " ac ",
     "مشكلة", "مشكله", "عطل", "خراب", "خربان", "تسريب", "صيانة", "صيانه", "مكيف", "انقطاع", "مكسور", "ما يشتغل", "مايشتغل",
     "broken", "leak", "not working", "repair", "maintenance", "a/c", "ac ",
 ]
@@ -172,9 +176,11 @@ def _tenant_entry(db: Session, conversation: Conversation, wa_id: str, lang: str
             conversation.intake_stage = "tenant_menu"
             what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
             return _pay(_tenant_hello(tenant, conversation, lang) + "\n" + TEXT["logged"][lang].format(what=what, id=item.id))
-        conversation.pending_request = pending[:2000]
+        # Save it in the CRM right away, so it isn't lost if they never send their details.
+        item = _log_request(db, conversation, None, wa_id, category, pending)
+        conversation.pending_request = f"req:{item.id}"
         conversation.intake_stage = "tenant_id"
-        return _pay(TEXT["tenant_id_pending"][lang])
+        return _pay(TEXT["tenant_id_pending"][lang].format(id=item.id))
     if tenant:
         conversation.intake_stage = "tenant_menu"
         return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
@@ -351,6 +357,16 @@ def handle_intake(
             return _pay(TEXT["tenant_id_again"][lang])
         conversation.tenant_note = (text or "").strip()[:500]
         pending = conversation.pending_request
+        if pending and pending.startswith("req:"):
+            # The problem is already in the CRM: attach who they are to it.
+            conversation.pending_request = None
+            item = db.get(TenantRequest, int(pending[4:])) if pending[4:].isdigit() else None
+            conversation.intake_stage = "tenant_menu"
+            if item is not None:
+                item.tenant_note = conversation.tenant_note
+                what = ("بلاغك" if item.category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if item.category == "maintenance" else "inquiry")
+                return _pay(TEXT["logged_pending"][lang].format(what=what, id=item.id))
+            return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(None, conversation, lang)))
         if pending:
             conversation.pending_request = None
             category = "maintenance" if _has_any(pending, ISSUE_WORDS) else "inquiry"

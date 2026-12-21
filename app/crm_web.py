@@ -91,8 +91,8 @@ button,.btn{font:inherit;font-weight:700;border:0;border-radius:10px;padding:9px
 
 
 def _page(title: str, body: str, active: str = "", flash: str | None = None) -> HTMLResponse:
-    nav = [("leads", "/crm", "العملاء المحتملون"), ("tenants", "/crm/tenants", "المستأجرون"),
-           ("requests", "/crm/requests", "طلبات المستأجرين")]
+    nav = [("leads", "/crm", "العملاء المحتملون"), ("questions", "/crm/questions", "أسئلة العملاء"),
+           ("tenants", "/crm/tenants", "المستأجرون"), ("requests", "/crm/requests", "طلبات المستأجرين")]
     links = "".join(f'<a href="{h}" class="{"on" if k == active else ""}">{t}</a>' for k, h, t in nav)
     note = f'<div class="flash">{escape(flash)}</div>' if flash else ""
     html = f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -184,6 +184,50 @@ def leads_page(request: Request, status: str = "", channel: str = "", q: str = "
 <div class="tbl"><table><thead><tr><th>الاسم</th><th>الجوال</th><th>القناة</th><th>العقار المطلوب</th><th>آخر سؤال</th><th>الحالة</th><th>آخر تواصل</th></tr></thead>
 <tbody>{rows}</tbody></table></div>"""
     return _page("العملاء", body, "leads")
+
+
+def _not_a_question(content: str | None) -> bool:
+    """Menu taps ("1", "0"), bare greetings and attachment markers aren't questions."""
+    from app.intake import MENU_WORDS, _is_pure_greeting
+
+    t = (content or "").strip()
+    if not t or t in {"📎 مرفق", "🎤 رسالة صوتية"}:
+        return True
+    plain = t.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if plain.isdigit() and len(plain) <= 2:
+        return True
+    return t.lower() in MENU_WORDS or _is_pure_greeting(t)
+
+
+@router.get("/questions", response_class=HTMLResponse)
+def questions_page(q: str = "", channel: str = "", user: str = Depends(require_user)):
+    db = SessionLocal()
+    try:
+        stmt = select(Message, Lead).join(Lead, Lead.contact_key == Message.wa_id).where(Message.role == "user")
+        if channel in CHANNEL_AR:
+            stmt = stmt.where(Lead.channel == channel)
+        if q.strip():
+            stmt = stmt.where(Message.content.ilike(f"%{q.strip()}%"))
+        rows = db.execute(stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(1500)).all()
+    finally:
+        db.close()
+    items = [(m, l) for m, l in rows if not _not_a_question(m.content)][:500]
+    ch_opts = '<option value="">كل القنوات</option>' + "".join(
+        f'<option value="{c}" {"selected" if c == channel else ""}>{t}</option>' for c, t in CHANNEL_AR.items())
+    filters = f"""<form class="inline card" method="get" action="/crm/questions">
+<label>بحث في الأسئلة<input name="q" value="{_e(q)}" placeholder="مثال: مكتب، العليا، سعر…"></label>
+<label>القناة<select name="channel">{ch_opts}</select></label><button>تصفية</button><a class="btn g" href="/crm/questions">مسح</a></form>"""
+    body_rows = "".join(
+        f"""<tr><td class="muted">{_dt(m.created_at)}</td>
+<td><a href="/crm/lead/{l.id}"><b>{_e(l.name) or 'بدون اسم'}</b></a><br>{_phone_links(l.phone)}</td>
+<td>{_e(CHANNEL_AR.get(l.channel, l.channel))}</td><td style="white-space:pre-wrap">{_e(m.content)}</td>
+<td>{_interest(l)}</td><td>{_status_pill(l.status, LEAD_STATUS_AR)}{' <span class="pill s-open">محوَّل للفريق</span>' if l.escalated else ''}</td></tr>"""
+        for m, l in items
+    ) or '<tr><td colspan="6" class="muted">لا توجد أسئلة بعد. كل ما يسأله الراغبون بالاستئجار على واتساب أو الموقع يظهر هنا.</td></tr>'
+    body = f"""<h1>أسئلة العملاء</h1><p class="muted">كل سؤال أو طلب كتبه الراغبون بالاستئجار (واتساب والموقع)، الأحدث أولاً. اضغط على الاسم لرؤية المحادثة كاملة.</p>
+{filters}<div class="tbl"><table><thead><tr><th>التاريخ</th><th>العميل</th><th>القناة</th><th>السؤال</th><th>العقار المطلوب</th><th>الحالة</th></tr></thead>
+<tbody>{body_rows}</tbody></table></div>"""
+    return _page("أسئلة العملاء", body, "questions")
 
 
 @router.get("/lead/{lead_id}", response_class=HTMLResponse)

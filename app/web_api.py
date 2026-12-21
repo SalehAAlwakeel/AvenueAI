@@ -14,6 +14,8 @@ from app.crm import find_phone_in_text, normalize_phone, record_inquiry
 from app.database import SessionLocal, get_or_create_conversation, get_recent_messages, save_message
 from app.listings import load_live_listings
 from app.handover import team_alert_text
+from app.intake import ISSUE_WORDS
+from app.models import TenantRequest
 from app.reply_layer import ReplyPayload
 from app.whatsapp import send_text_message_sync
 
@@ -61,8 +63,8 @@ class CallbackIn(BaseModel):
 
 WEBSITE_WHATSAPP = "+966 59 202 8028"
 TENANT_WEB_NOTE = {
-    "ar": "للمستأجرين الحاليين: راسلنا على واتساب {wa} واختر «مستأجر حالي» لتسجيل البلاغ أو الاستفسار وسيتابعه فريقنا.",
-    "en": "For current tenants: message us on WhatsApp {wa} and choose \"current tenant\" to log your request — our team will follow up.",
+    "ar": "✅ سجّلنا طلبك برقم #{id} وسيتابعه فريقنا.\nللمتابعة أسرع راسلنا على واتساب {wa} واذكر اسمك واسم المبنى ورقم الوحدة.",
+    "en": "✅ We've logged your request as #{id} and our team will follow up.\nFor a faster follow-up, message us on WhatsApp {wa} with your name, building and unit number.",
 }
 
 
@@ -102,8 +104,21 @@ def chat(body: ChatIn, request: Request, background: BackgroundTasks, settings: 
             )
         reply = payload.text
         if payload.tenant_switch:
+            # Existing tenant writing on the website: save the request in the CRM right away.
             lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
-            reply = f"{reply}\n\n{TENANT_WEB_NOTE[lang].format(wa=WEBSITE_WHATSAPP)}".strip()
+            is_issue = any(w in text.lower() for w in ISSUE_WORDS)
+            req = TenantRequest(
+                tenant_id=None,
+                phone=phone or conversation.contact_phone,
+                category="maintenance" if is_issue else "inquiry",
+                text=text[:2000],
+                status="open",
+                tenant_note=("من الموقع" + (f" — {body.name}" if body.name else "")),
+            )
+            db.add(req)
+            db.flush()
+            note = TENANT_WEB_NOTE[lang].format(wa=WEBSITE_WHATSAPP, id=req.id)
+            reply = f"{reply}\n\n{note}".strip()
         save_message(db, key, "assistant", reply)
         notes = []
         if payload.profile_note:
