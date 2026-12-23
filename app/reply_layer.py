@@ -1,5 +1,4 @@
 import re
-from urllib.parse import quote
 from dataclasses import dataclass
 
 import pandas as pd
@@ -189,22 +188,6 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "Unit:\n{unit}"
         ),
     },
-    "handover": {
-        "ar": (
-            "اخترت هذه الوحدة:\n{unit}\n\n"
-            "ممتاز! 🤝 حوّلنا طلبك إلى فريق التأجير وسيتواصلون معك قريباً.\n\n"
-            "وللتواصل معهم مباشرة على واتساب الآن، اضغط هنا:\n{link}"
-        ),
-        "en": (
-            "You chose this unit:\n{unit}\n\n"
-            "Great! 🤝 We've passed your request to our leasing team and they'll contact you shortly.\n\n"
-            "To chat with them on WhatsApp right now, tap here:\n{link}"
-        ),
-    },
-    "handover_prefill": {
-        "ar": "أرغب باستئجار الوحدة {id}",
-        "en": "I'd like to rent unit {id}",
-    },
     "manager_missing": {
         "ar": "رقم مدير المبنى غير متوفر حالياً. للتواصل مع الإدارة: {ceo_phone}",
         "en": "Building manager number is not available yet. Contact management: {ceo_phone}",
@@ -255,8 +238,14 @@ class ReplyPayload:
     profile_note: str | None = None
     # Menu step done; the assistant should now answer this earlier question.
     ai_question: str | None = None
+    # Floor plans to send: [{"url", "kind": image|document, "filename"}]
+    attachments: list[dict] = None  # type: ignore[assignment]
+    # A tenant request was completed this turn (alert the department).
+    request_id: int | None = None
 
     def __post_init__(self):
+        if self.attachments is None:
+            self.attachments = []
         if self.image_urls is None:
             self.image_urls = []
         if self.video_urls is None:
@@ -657,21 +646,12 @@ def handle_more_info(settings, text: str, conversation: Conversation) -> ReplyPa
     return handle_unit_followup(settings, text, conversation)
 
 
-def _wa_digits(phone: str) -> str:
-    return re.sub(r"\D", "", phone or "")
-
-
-def handover_link(settings, row: dict, lang: str) -> str:
-    unit = row.get("unit_ar") if lang == "ar" else (row.get("unit_en") or row.get("unit_ar"))
-    building = row.get("building_ar") if lang == "ar" else (row.get("building_en") or row.get("building_ar"))
-    prefill = _msg("handover_prefill", lang, unit=unit or row.get("id"), building=building or "", id=row.get("id"))
-    return f"https://wa.me/{_wa_digits(settings.handover_phone)}?text={quote(prefill)}"
-
-
 def handle_unit_followup(settings, text: str, conversation: Conversation) -> ReplyPayload | None:
-    """After units are shown, the customer picks one (number, "the second", "I want
-    to rent it", more info, visit). We confirm the unit, send its video if there is
-    one, and hand the chat over to the leasing team's WhatsApp number."""
+    """Rule-based path (AI unreachable): after units are shown the customer picks one (number,
+    "the second", "I want to rent it"…). Show its location and details first; once they've seen
+    those and still want it, hand over to the leasing team."""
+    from app.presentation import handover_payload, present_unit
+
     if not conversation.listing_match_ids:
         return None
     if not (is_unit_followup(text) or is_unit_choice(text)):
@@ -684,21 +664,13 @@ def handle_unit_followup(settings, text: str, conversation: Conversation) -> Rep
         return ReplyPayload(text=_msg("which_property", lang))
 
     # Keep focus on the chosen unit.
+    already_seen = conversation.presented_listing_id == str(row["id"])
     conversation.listing_match_ids = str(row["id"])
     conversation.listing_offset = 1
     conversation.flow_stage = "shown"
-
-    unit_summary = format_unit_card(row, lang)
-    video_urls = _split_urls(row.get("video_urls"))
-    image_urls = _split_urls(row.get("image_urls")) if not video_urls else []
-    return ReplyPayload(
-        text=_msg("handover", lang, unit=unit_summary, link=handover_link(settings, row, lang)),
-        video_urls=video_urls,
-        image_urls=image_urls,
-        escalated=True,
-        handover={"listing_ids": [str(row["id"])], "units": [format_unit_card(row, "ar")],
-                  "reason": "wants_to_rent", "summary": ""},
-    )
+    if already_seen:
+        return handover_payload(settings, conversation, row, lang)
+    return present_unit(settings, conversation, row, lang)
 
 
 def _merge_criteria(criteria: QueryCriteria, override: QueryCriteria | None) -> QueryCriteria:

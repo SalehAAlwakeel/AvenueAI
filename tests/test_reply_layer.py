@@ -293,42 +293,34 @@ def test_cards_ask_for_more_info_not_viewing(settings: Settings, conversation: C
 HANDOVER_LINK = "https://wa.me/966554898000?text="
 
 
-def test_choosing_a_unit_hands_over_to_leasing_team(settings: Settings, conversation: Conversation):
+def test_choosing_a_unit_shows_location_and_details_first(settings: Settings, conversation: Conversation):
     reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
     conversation.listing_match_ids = ",".join(state.match_ids)
     conversation.listing_offset = state.offset
 
     payload = handle_unit_followup(settings, "نعم عن الأولى", conversation)
-    assert payload is not None
-    assert payload.escalated is True
-    assert payload.handover and payload.handover["listing_ids"] == [state.match_ids[0]]
-    assert HANDOVER_LINK in payload.text
-    assert "فريق التأجير" in payload.text
+    assert payload is not None and payload.handover is None
+    assert payload.text.index("📍 الموقع") < payload.text.index("📋 التفاصيل") < payload.text.index("هل تناسبك هذه الوحدة؟")
+    assert conversation.presented_listing_id == state.match_ids[0]
+
+    # Seen it, still wants it → leasing team
+    payload = handle_unit_followup(settings, "أبي أستأجر", conversation)
+    assert payload.escalated is True and payload.handover["listing_ids"] == [state.match_ids[0]]
+    assert HANDOVER_LINK in payload.text and "فريق التأجير" in payload.text
     assert settings.ceo_phone not in payload.text
 
 
-def test_choosing_by_number_hands_over(settings: Settings, conversation: Conversation):
+def test_choosing_by_number_picks_the_right_unit(settings: Settings, conversation: Conversation):
     reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
     if len(state.match_ids) < 2:
         pytest.skip("needs two matches")
     for choice in ("2", "٢", "رقم 2", "الثانية"):
         conversation.listing_match_ids = ",".join(state.match_ids)
         conversation.listing_offset = state.offset
+        conversation.presented_listing_id = None
         payload = handle_unit_followup(settings, choice, conversation)
-        assert payload is not None, choice
-        assert payload.handover["listing_ids"] == [state.match_ids[1]], choice
-        assert HANDOVER_LINK in payload.text
-
-
-def test_rent_intent_hands_over(settings: Settings, conversation: Conversation):
-    reply, state = run_flow(settings, conversation, ["شقة في الملز 2 غرف"])
-    conversation.listing_match_ids = state.match_ids[0]
-    conversation.listing_offset = 1
-
-    payload = handle_unit_followup(settings, "أبي أستأجر", conversation)
-    assert payload is not None
-    assert payload.handover is not None
-    assert HANDOVER_LINK in payload.text
+        assert payload is not None and payload.handover is None, choice
+        assert conversation.presented_listing_id == state.match_ids[1], choice
 
 
 def test_unrelated_text_is_not_a_choice(settings: Settings, conversation: Conversation):

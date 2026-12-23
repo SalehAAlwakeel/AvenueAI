@@ -1,6 +1,28 @@
-"""Alert the leasing team when a customer is handed over (WhatsApp or website)."""
+"""Handing a customer to the leasing team: what the customer sees, the thank-you, and the team's alert."""
+
+import re
+from urllib.parse import quote
 
 from app.config import Settings
+
+HANDOVER_BLOCK = {
+    "ar": "✅ حوّلنا طلبك لفريق التأجير وسيتواصلون معك قريباً.\nللتواصل معهم مباشرة على واتساب اضغط هنا:\n{link}",
+    "en": "✅ We've passed your request to our leasing team and they'll contact you shortly.\nTo chat with them on WhatsApp now, tap here:\n{link}",
+}
+# Added after every completed step (hand-over or logged request).
+THANK_YOU = {
+    "ar": "شكراً لتواصلك معنا 🌟\nللرجوع للقائمة الرئيسية أرسل 1",
+    "en": "Thank you for contacting us 🌟\nTo return to the main menu, send 1",
+}
+
+
+def handover_link(settings: Settings, lang: str, listing_ids: list[str]) -> str:
+    digits = re.sub(r"\D", "", settings.handover_phone)
+    if listing_ids:
+        prefill = ("أرغب باستئجار الوحدة " if lang == "ar" else "I'd like to rent unit ") + "، ".join(listing_ids)
+    else:
+        prefill = "السلام عليكم، أرغب بالتواصل مع فريق التأجير" if lang == "ar" else "Hello, I'd like to talk to the leasing team"
+    return f"https://wa.me/{digits}?text={quote(prefill)}"
 
 REASON_AR = {
     "wants_to_rent": "يرغب بالاستئجار",

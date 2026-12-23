@@ -103,6 +103,7 @@ def sends(monkeypatch):
     monkeypatch.setattr(webhook, "send_text_message", fake_send)
     monkeypatch.setattr(webhook, "send_image_message", fake_send)
     monkeypatch.setattr(webhook, "send_video_message", fake_send)
+    monkeypatch.setattr(webhook, "send_document_message", fake_send)
     monkeypatch.setattr(web_api, "send_text_message_sync", fake_sync)
     return sent
 
@@ -121,19 +122,68 @@ KHARJ_19_20_21 = ["BM-SHW-016", "BM-SHW-017", "BM-SHW-018"]
 # ---------------------------------------------------------------------------
 # Brain behaviour (plumbing around the model)
 # ---------------------------------------------------------------------------
-def test_choosing_showroom_21_hands_over_with_that_unit(settings, use_ai):
-    use_ai(FakeAI([
+def test_choosing_showroom_21_shows_it_then_hands_over_on_yes(settings, use_ai):
+    # Even if the AI jumps straight to the hand-over, the customer sees location + details first.
+    fake = use_ai(FakeAI([
         {"tools": [("hand_over_to_leasing_team", {"unit_ids": ["BM-SHW-018"], "reason": "wants_to_rent",
                                                   "summary_ar": "يرغب باستئجار معرض 21 في الخرج"})]},
-        {"text": "ممتاز، اخترت معرض رقم 21 في الخرج أفنيو 👍"},
+        {"text": "Great choice 👍"},
     ]))
     c = _conv(KHARJ_19_20_21, lang="en")
     p = run_agent(settings, [], "Showroom no.21", c)
-    assert p.handover["listing_ids"] == ["BM-SHW-018"]
-    assert "معرض رقم 21" in p.handover["units"][0]
+    assert p.handover is None and c.presented_listing_id == "BM-SHW-018"
+    assert "📍 Location: Al Kharj Avenue" in p.text and "Showroom No. 21" in p.text and "100 sqm" in p.text
+    assert "SAR 100,000 / year" in p.text and p.text.endswith("2️⃣ Show me other options")
+
+    calls = len(fake.calls)
+    p = generate_reply(settings, [], "1", c)
+    assert len(fake.calls) == calls, "a plain yes doesn't need the AI"
+    assert p.escalated and p.handover["listing_ids"] == ["BM-SHW-018"] and "معرض رقم 21" in p.handover["units"][0]
     assert f"https://wa.me/{TEAM}?text=" in p.text and "BM-SHW-018" in p.text
-    assert c.chosen_listing_id == "BM-SHW-018"
-    assert p.escalated
+    assert c.chosen_listing_id == "BM-SHW-018" and c.presented_listing_id is None
+
+
+def test_agreeing_in_own_words_lets_the_ai_hand_over(settings, use_ai):
+    use_ai(FakeAI([
+        {"tools": [("hand_over_to_leasing_team", {"unit_ids": ["BM-SHW-018"], "reason": "wants_to_rent", "summary_ar": "موافق"})]},
+        {"text": "أبشر"},
+    ]))
+    c = _conv(KHARJ_19_20_21)
+    c.presented_listing_id = "BM-SHW-018"
+    p = generate_reply(settings, [], "حلو المكان والسعر مناسب لي توكلنا على الله", c)
+    assert p.handover and p.handover["listing_ids"] == ["BM-SHW-018"]
+
+
+def test_other_options_after_seeing_a_unit(settings, use_ai):
+    fake = use_ai(FakeAI([
+        {"tools": [("show_units", {"unit_ids": ["BM-SHW-016"]})]},
+        {"text": "هذا خيار آخر:\n[UNITS]\nيناسبك؟"},
+    ]))
+    c = _conv(KHARJ_19_20_21)
+    c.presented_listing_id = "BM-SHW-018"
+    p = generate_reply(settings, [], "2", c)
+    assert fake.calls[0]["messages"][-1]["content"] == "هذه الوحدة لا تناسبني، أبغى خيارات أخرى"
+    assert p.handover is None and "معرض رقم 19" in p.text and c.presented_listing_id is None
+
+
+def test_question_about_the_shown_unit_goes_to_the_ai_and_yes_still_works(settings, use_ai):
+    use_ai(FakeAI([{"text": "المعرض دورين: أرضي 50 وثاني 50. أحولك لفريق التأجير؟"}]))
+    c = _conv(KHARJ_19_20_21)
+    c.presented_listing_id = "BM-SHW-018"
+    p = generate_reply(settings, [], "نعم بس كم دور؟", c)
+    assert p.handover is None and "دورين" in p.text and c.presented_listing_id == "BM-SHW-018"
+    assert generate_reply(settings, [], "نعم", c).handover["listing_ids"] == ["BM-SHW-018"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("1", "yes"), ("١", "yes"), ("نعم", "yes"), ("نعم حولني", "yes"), ("أيوه", "yes"), ("مناسبة", "yes"), ("ok", "yes"), ("Yes please", "yes"),
+    ("2", "other"), ("لا", "other"), ("خيارات أخرى", "other"), ("no", "other"),
+    ("نعم بس كم السعر", None), ("معرض 20", None), ("كم المساحة؟", None), ("نعم 20", None), ("12", None), ("", None),
+])
+def test_answer_to_offer(text, expected):
+    from app.presentation import answer_to_offer
+
+    assert answer_to_offer(text) == expected
 
 
 def test_cards_come_from_the_sheet_not_the_ai(settings, use_ai):
@@ -271,8 +321,14 @@ def test_whatsapp_full_flow_menu_then_ai_then_handover(client, settings, use_ai,
     new = sends[before:]
     customer = [b for to, b in new if to == wa]
     team = [b for to, b in new if to == TEAM]
-    assert customer and f"https://wa.me/{TEAM}?text=" in customer[-1]
-    assert team and "نورة تبي معرض 21" in team[0] and "معرض رقم 21" in team[0] and "/crm/lead/" in team[0]
+    assert "📍 الموقع" in customer[-1] and "هل تناسبك هذه الوحدة؟" in customer[-1] and not team
+    before = len(sends)
+    _wa_post(client, wa, "1", name="Nora")  # yes
+    customer = [b for to, b in sends[before:] if to == wa]
+    team = [b for to, b in sends[before:] if to == TEAM]
+    assert f"https://wa.me/{TEAM}?text=" in customer[-1]
+    assert "شكراً لتواصلك معنا" in customer[-1] and customer[-1].endswith("للرجوع للقائمة الرئيسية أرسل 1")
+    assert team and "Nora" in team[0] and "معرض رقم 21" in team[0] and "/crm/lead/" in team[0]
     db = SessionLocal()
     lead = db.query(Lead).filter_by(contact_key=wa).one()
     assert lead.escalated and lead.interest_listing_id == "BM-SHW-018" and "تم التحويل" in (lead.notes or "")
@@ -325,9 +381,9 @@ def test_whatsapp_tenant_describes_problem_first(client, settings, use_ai, sends
     _wa_post(client, wa, "المكيف خربان في مكتبي من أمس")
     assert "اختر اللغة" in sends[-1][1]
     _wa_post(client, wa, "1")
-    assert "سجّلنا ملاحظتك" in sends[-1][1]
-    _wa_post(client, wa, "سلمان – العليا أفنيو – مكتب 13")
-    assert "#" in sends[-1][1] and "تم تسجيل بلاغك" in sends[-1][1]
+    assert "سجّلناه برقم #" in sends[-1][1]
+    _wa_post(client, wa, "سلمان – العليا أفنيو – مكتب 13 – 0511110005")
+    assert "#" in sends[-1][1] and "القسم المختص" in sends[-1][1]
     db = SessionLocal()
     req = db.query(TenantRequest).filter_by(phone=wa).one()
     assert req.category == "maintenance" and "المكيف" in req.text and "سلمان" in (req.tenant_note or "")
@@ -336,11 +392,11 @@ def test_whatsapp_tenant_describes_problem_first(client, settings, use_ai, sends
 
 def test_whatsapp_ai_switches_to_tenant_menu(client, settings, use_ai, sends):
     wa = "966511110006"
-    for t in ["hello", "2", "2"]:  # English → renter → type menu
+    for t in ["hello", "2", "2", "2"]:  # English → renter → offices
         _wa_post(client, wa, t)
     use_ai(FakeAI([{"tools": [("start_tenant_services", {})]}, {"text": "Sorry to hear that!"}]))
     _wa_post(client, wa, "actually I already rent from you and the door lock is broken")
-    assert "Sorry to hear that!" in sends[-1][1] and "Please type your name" in sends[-1][1]
+    assert "Sorry to hear that!" in sends[-1][1] and "Tenant name" in sends[-1][1] and "logged it as #" in sends[-1][1]
 
 
 def test_whatsapp_returning_customer_greeting_after_a_day(client, settings, use_ai, sends):
@@ -436,14 +492,13 @@ def test_units_typed_by_the_ai_are_not_shown_twice(settings, use_ai):
 
 def test_tenant_typing_1_instead_of_name_is_asked_again(client, settings, use_ai, sends):
     wa = "966511110010"
-    for t in ["مرحبا", "1", "1"]:
+    for t in ["مرحبا", "1", "1", "1", "1"]:
         _wa_post(client, wa, t)
-    _wa_post(client, wa, "1")
-    assert "في رسالة واحدة" in sends[-1][1]
+    assert "فضلاً يرجى تزويدنا بالبيانات التالية" in sends[-1][1]
     _wa_post(client, wa, "ريم – ندى أفنيو – شقة 6")
-    assert "الإبلاغ عن عطل" in sends[-1][1]
-    _wa_post(client, wa, "1")
-    assert "وصفاً مختصراً" in sends[-1][1]
+    assert "بقي فقط" in sends[-1][1] and "رقم التواصل" in sends[-1][1] and "المبنى" not in sends[-1][1]
+    _wa_post(client, wa, "نفس الرقم")
+    assert "يرجى تزويدنا بطلبك" in sends[-1][1]
 
 
 def test_report_a_problem_first_message_goes_to_tenant_services(client, settings, use_ai, sends):
@@ -451,7 +506,7 @@ def test_report_a_problem_first_message_goes_to_tenant_services(client, settings
     _wa_post(client, "966511110011", "ابي ابلغ عن مشكلة في الكهرباء")
     assert "اختر اللغة" in sends[-1][1]
     _wa_post(client, "966511110011", "1")
-    assert "سجّلنا ملاحظتك" in sends[-1][1] and not fake.calls
+    assert "سجّلناه برقم #" in sends[-1][1] and not fake.calls
 
 
 def test_any_crash_still_gets_a_reply(client, settings, monkeypatch, sends):

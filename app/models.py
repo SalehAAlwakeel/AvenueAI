@@ -30,7 +30,9 @@ class Conversation(Base):
     pref_area_sqm: Mapped[float | None] = mapped_column(nullable=True)
     # Sticky reply language: "ar" | "en". Neutral replies (numbers, yes/ok) keep this.
     pref_lang: Mapped[str | None] = mapped_column(String(8), nullable=True)
-    # WhatsApp welcome menu: lang → role → (rent_type | tenant_id → tenant_menu → tenant_issue/tenant_inquiry) → done
+    # Menu: lang → role → renter: rent_type → done (assistant)
+    #                   → tenant: tenant_type → tenant_same | tenant_id → tenant_request
+    #       → closing (thank-you, "1" = main menu) → closed (ended automatically) · rating (1–5 after a request is closed)
     intake_stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
     intake_role: Mapped[str | None] = mapped_column(String(8), nullable=True)  # renter | tenant
     tenant_note: Mapped[str | None] = mapped_column(Text, nullable=True)  # name/unit typed by an unregistered tenant
@@ -40,6 +42,14 @@ class Conversation(Base):
     contact_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # A problem a tenant described before telling us who they are (logged once they do)
     pending_request: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Unit whose location + details were just shown; "1 / yes" hands the customer over for it.
+    presented_listing_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Tenant flow: maintenance | inquiry, and the details they gave (JSON: name, building, unit, contact)
+    tenant_category: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    tenant_details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_request_id: Mapped[int | None] = mapped_column(nullable=True)
+    # When the thank-you message was sent; the chat ends automatically a few minutes later.
+    closing_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -116,5 +126,51 @@ class TenantRequest(Base):
     tenant_note: Mapped[str | None] = mapped_column(Text, nullable=True)  # for tenants not yet in the tenants list
     text: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16), default="open")  # open | in_progress | done
+    # Who sent it, as they typed it (tenant name as in the lease, building, unit, contact number)
+    req_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    req_building: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    req_unit: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    req_contact: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Follow-up: received = created_at, then response and closure (UTC)
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Outcome of the WhatsApp update to the tenant: sent | window | no_phone | failed | skipped
+    notify_responded: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    notify_closed: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    staff_note: Mapped[str | None] = mapped_column(Text, nullable=True)  # last note sent to the tenant
+    rating: Mapped[int | None] = mapped_column(nullable=True)  # 1–5
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+# ---------------------------------------------------------------------------
+# Property info managed in the CRM (map links, floor plans) and settings
+# ---------------------------------------------------------------------------
+class BuildingInfo(Base):
+    __tablename__ = "building_info"
+
+    building_key: Mapped[str] = mapped_column(String(128), primary_key=True)  # building_en in the vacancy sheet
+    map_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class PropertyFile(Base):
+    """A floor plan (image or PDF) for one unit, or for a whole building."""
+
+    __tablename__ = "property_files"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)  # unguessable public link
+    building_key: Mapped[str] = mapped_column(String(128), index=True)
+    listing_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)  # empty = whole building
+    filename: Mapped[str] = mapped_column(String(255))
+    mime: Mapped[str] = mapped_column(String(64))
+    size: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)

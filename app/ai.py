@@ -2,6 +2,7 @@ import logging
 
 from app.config import Settings
 from app.i18n import resolve_lang
+from app.listings import load_live_listings
 from app.models import Conversation, Message
 from app.query_classifier import is_greeting_message, is_listing_query, is_unit_choice, is_unit_followup
 from app.reply_layer import (
@@ -68,6 +69,20 @@ def generate_reply(
     lang: str | None = None,
 ) -> ReplyPayload:
     """Answer a renter. The AI agent is the brain; the older rule-based flow answers if the AI is unreachable."""
+    # A unit was just shown with "does it suit you? 1 yes / 2 other options".
+    if conversation.presented_listing_id:
+        from app.presentation import OTHER_OPTIONS, answer_to_offer, handover_payload
+
+        answer = answer_to_offer(user_message)
+        if answer:
+            offer_lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else resolve_lang(user_message)
+            row = next((r for r in load_live_listings(settings)
+                        if str(r.get("id")) == conversation.presented_listing_id), None)
+            conversation.presented_listing_id = None
+            if answer == "yes" and row is not None:
+                return handover_payload(settings, conversation, row, offer_lang)
+            conversation.chosen_listing_id = None
+            user_message, lang = OTHER_OPTIONS[offer_lang], offer_lang
     if settings.agent_enabled:
         from app.agent import run_agent
 

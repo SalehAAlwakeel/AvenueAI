@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.listings import load_live_listings
 from app.models import Conversation, Lead, Message, Tenant, TenantRequest
+from app.timeutil import fmt_riyadh, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ def record_inquiry(
     if interest:
         lead.interest_unit = interest.strip()[:128]
     if note and note.strip() and note.strip() not in (lead.notes or ""):
-        stamp = datetime.now(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M")
+        stamp = fmt_riyadh(utcnow())
         lead.notes = ((lead.notes + "\n") if lead.notes else "") + f"[{stamp}] {note.strip()}"
 
     if conversation is not None:

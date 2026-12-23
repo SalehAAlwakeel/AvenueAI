@@ -10,7 +10,8 @@ Tools the AI can use:
   show_units                 put unit cards (exact data) in the reply
   search_units               filter the vacancy list (type / area / budget / size / bedrooms)
   get_unit_details           everything we know about one unit
-  send_unit_media            send the unit's video / photos if we have any
+  present_unit               one chosen unit: Google Maps location, details, floor plan, "does it suit you?"
+  send_unit_media            send the unit's video / photos / floor plan if we have any
   hand_over_to_leasing_team  pass the customer to the leasing team (+966 55 489 8000)
   save_customer_info         store what we learnt about the customer in the CRM
   start_tenant_services      the person is an existing tenant → tenant menu (issues / inquiries)
@@ -25,14 +26,16 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from urllib.parse import quote
 
 from openai import OpenAI
 
 from app.config import Settings
+from app.handover import HANDOVER_BLOCK, handover_link
 from app.i18n import detect_lang, is_lang_ambiguous, unit_label_en
 from app.listings import load_bot_rules, load_live_listings
 from app.models import Conversation, Message
+from app.presentation import locations_block, present_unit
+from app.property_info import PropertyInfo, building_key, load_property_info, plan_attachments
 from app.reply_layer import ReplyPayload, format_unit_card
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,8 @@ class TurnState:
     cards: list[dict] = field(default_factory=list)
     video_urls: list[str] = field(default_factory=list)
     image_urls: list[str] = field(default_factory=list)
+    attachments: list[dict] = field(default_factory=list)  # floor plans
+    presented: dict | None = None  # the one unit shown with location + details this turn
     handover: dict | None = None
     tenant_switch: bool = False
     profile_note: str | None = None
@@ -102,7 +107,7 @@ def _city(row: dict) -> str:
     return "Al Kharj (~80 km from Riyadh)" if "kharj" in str(row.get("district_en") or "").lower() else "Riyadh"
 
 
-def _inventory_line(row: dict) -> str:
+def _inventory_line(row: dict, info: PropertyInfo | None = None) -> str:
     parts = [
         str(row.get("id")),
         str(row.get("type")),
@@ -135,6 +140,8 @@ def _inventory_line(row: dict) -> str:
         media.append("video")
     if row.get("image_urls"):
         media.append("photos")
+    if info and info.plans_for(row):
+        media.append("floor plan")
     parts.append("media: " + ("/".join(media) if media else "none"))
     return " | ".join(parts)
 
@@ -238,8 +245,25 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "present_unit",
+            "description": (
+                "The customer picked, or asks to know more about, ONE specific unit. The system sends the building's "
+                "Google Maps location, then all the unit's details and its floor plan if we have one, then asks "
+                "'Does this unit suit you? 1 yes, connect me / 2 other options'. Always do this before handing over "
+                "someone who wants to rent a unit."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"unit_id": {"type": "string"}},
+                "required": ["unit_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_unit_media",
-            "description": "Send the unit's video and photos to the customer, if any exist. Returns what was sent.",
+            "description": "Send the unit's video, photos and floor plan (المسقط) to the customer, if any exist. Returns what was sent.",
             "parameters": {
                 "type": "object",
                 "properties": {"unit_id": {"type": "string"}},
@@ -253,9 +277,10 @@ TOOLS = [
             "name": "hand_over_to_leasing_team",
             "description": (
                 "Hand the customer over to the human leasing team. The system then appends a message with a "
-                "WhatsApp link to the team and alerts the team with your summary. Use when the customer picks a "
-                "unit / wants to rent / wants a viewing / asks for a person / negotiates / asks something only "
-                "the team can answer. Do NOT write the link or phone number yourself."
+                "WhatsApp link to the team, thanks the customer, and alerts the team with your summary. Use when the "
+                "customer has seen a unit's location and details (present_unit) and agrees, or wants a viewing / asks "
+                "for a person / negotiates / asks something only the team can answer. Do NOT write the link or phone "
+                "number yourself."
             ),
             "parameters": {
                 "type": "object",
@@ -313,6 +338,8 @@ class ToolRunner:
         self.conversation = conversation
         self.state = state
         self.listings = load_live_listings(settings)
+        self.info = load_property_info()
+        self.seen_before = conversation.presented_listing_id  # unit already presented in an earlier message
         self.by_id = {str(r.get("id")).upper(): r for r in self.listings}
 
     def _row(self, unit_id) -> dict | None:
@@ -377,7 +404,22 @@ class ToolRunner:
         details = _unit_public(row)
         details["building_manager_phone_on_file"] = bool(row.get("building_manager_phone"))
         details["last_updated"] = str(row.get("updated_at") or "")
+        details["google_maps"] = self.info.map_url(row) or "not on file"
+        details["has_floor_plan"] = bool(self.info.plans_for(row))
         return details
+
+    def tool_present_unit(self, unit_id=None, **_) -> dict:
+        row = self._row(unit_id)
+        if row is None:
+            return {"error": f"No available unit with id {unit_id}. It may be rented or not exist."}
+        self.state.presented = row
+        return {
+            "will_show": ["Google Maps location" if self.info.map_url(row) else "building and district",
+                          "all unit details with the exact price"]
+            + (["floor plan"] if self.info.plans_for(row) else []) + ["the question: does this unit suit you? 1 yes / 2 other"],
+            "note": "Write at most one short line before it (or answer what they asked). Don't repeat the details, "
+                    "don't ask another question.",
+        }
 
     def tool_send_unit_media(self, unit_id=None, **_) -> dict:
         row = self._row(unit_id)
@@ -387,12 +429,19 @@ class ToolRunner:
         images = _split_urls(row.get("image_urls"))
         self.state.video_urls.extend(v for v in videos if v not in self.state.video_urls)
         self.state.image_urls.extend(i for i in images if i not in self.state.image_urls)
-        if not videos and not images:
-            return {"sent": "nothing", "note": "No video or photos for this unit yet. The leasing team can send them or arrange a viewing."}
-        return {"sent": {"videos": len(videos), "photos": len(images)}}
+        plans = [a for a in plan_attachments(self.settings, self.info.plans_for(row)) if a not in self.state.attachments]
+        self.state.attachments.extend(plans)
+        if not videos and not images and not plans:
+            return {"sent": "nothing", "note": "No video, photos or floor plan for this unit yet. The leasing team can send them or arrange a viewing."}
+        return {"sent": {"videos": len(videos), "photos": len(images), "floor_plans": len(plans)}}
 
     def tool_hand_over_to_leasing_team(self, unit_ids=None, reason="wants_to_rent", summary_ar="", **_) -> dict:
         rows = [r for r in (self._row(u) for u in unit_ids or []) if r is not None]
+        if reason == "wants_to_rent" and len(rows) == 1 and str(rows[0]["id"]) != self.seen_before:
+            # They haven't seen this unit's location and details yet: show those first, hand over once they agree.
+            result = self.tool_present_unit(rows[0]["id"])
+            return {"handed_over": False, "instead": "The customer sees the unit's location and details first and confirms with 1.", **result}
+        self.state.presented = None
         self.state.handover = {
             "listing_ids": [str(r["id"]) for r in rows],
             "units": [format_unit_card(r, "ar") for r in rows],
@@ -405,7 +454,7 @@ class ToolRunner:
             self.conversation.pref_district_en = rows[0].get("district_en") or self.conversation.pref_district_en
         return {
             "done": True,
-            "note": "The system appends the hand-over message with the WhatsApp link and alerts the team. "
+            "note": "The system appends the hand-over message with the WhatsApp link and a thank-you, and alerts the team. "
                     "Write only a short warm confirmation (mention the unit if any). No link, no phone number.",
         }
 
@@ -484,7 +533,12 @@ def build_system_prompt(settings: Settings, conversation: Conversation, lang: st
     shown = _shown_units(conversation, by_id)
     shown_lines = "\n".join(f"- {r['id']}: {r.get('unit_ar')} — {r.get('building_ar')}" for r in shown[-15:]) or "- none yet"
     chosen = conversation.chosen_listing_id or "none"
-    inventory = "\n".join(_inventory_line(r) for r in listings[:150])
+    info = load_property_info()
+    inventory = "\n".join(_inventory_line(r, info) for r in listings[:150])
+    buildings = {}
+    for r in listings:
+        buildings.setdefault(building_key(r), f"{r.get('building_ar')} / {r.get('building_en')}: {info.map_url(r) or 'no map link on file'}")
+    map_lines = "\n".join(buildings.values())
     language = "Arabic (natural Saudi tone)" if lang == "ar" else "English"
     channel_note = (
         "Channel: WhatsApp. We already have the customer's WhatsApp number."
@@ -523,17 +577,21 @@ HOW TO ACT IN EACH SITUATION
    "الأخير"), feature ("the cheapest", "the one near the cinema"), or "this one" when one unit is in focus —
    work out which unit from the units already shown and the inventory. Unit numbers repeat across buildings
    (e.g. "معرض رقم 2" exists in Izdihar and Mursalat): use the building in focus; ask only if truly ambiguous.
-3. Customer picks a unit and shows ANY interest in renting (wants it, wants to rent, book, reserve, visit/view,
-   "I'm interested", answers your "which one?" question, or simply names the unit after asking to rent):
-   call hand_over_to_leasing_team with that unit immediately. Don't ask extra questions first.
+3. Customer picks ONE unit (names it, wants it, wants to rent/book it, answers your "which one?" question, or asks
+   for its details): call present_unit with that unit. The system shows its Google Maps location, then its details
+   and floor plan, then asks if it suits them. Don't hand over before that and don't ask extra questions.
+   When they have seen it and agree in any wording, call hand_over_to_leasing_team (reason wants_to_rent).
+   If they want something else, show other suitable units.
 4. Customer says "I want to rent" but several units are in play and none is chosen: ask which one by naming
    the units briefly (e.g. "معرض 19 أو 20 أو 21؟") — never ask them to send "1, 2 or 3".
 5. Customer asks for a person/agent/human/call, or wants a viewing, or negotiates price/discount, or asks about
    contracts, VAT details, financing, a unit not in the list, or anything you can't answer from the data:
    call hand_over_to_leasing_team right away (include the unit if one is in focus). Never make them choose a unit first.
-6. Customer asks about a unit's details: answer from the data (get_unit_details if needed). If they want
-   photos/video, call send_unit_media; if there are none, say the team can send them or arrange a viewing.
-   Then offer once: "تبغى أحولك لفريق التأجير لترتيب معاينة أو حجز؟"
+6. Customer asks a question about a unit they have already seen: answer it from the data in one or two lines
+   (get_unit_details if needed). For photos, video or the floor plan (المسقط) call send_unit_media; if there are none,
+   say the team can send them or arrange a viewing. Then ask once if they'd like to be connected to the leasing team.
+   Where is a building? Give its Google Maps link from BUILDING LOCATIONS exactly as written; if there is none, give the
+   district and say the leasing team will send the pin.
 7. "Send more" / "anything else?": show the next best units not shown yet.
 8. Nothing matches: say so honestly, show the closest alternatives (clearly called alternatives), and offer to
    pass their exact need to the leasing team.
@@ -555,11 +613,15 @@ HARD RULES
   then {UNITS_PLACEHOLDER}, then one short question. Example: "حياك الله! هذي المكاتب المتاحة في العليا:\n{UNITS_PLACEHOLDER}\nأي واحد يناسبك؟"
 - Never negotiate, promise discounts or accept offers. Never quote a bare price without its terms.
 - Never write phone numbers or wa.me links for the leasing team — the system adds them on hand-over.
+- Never write a thank-you / goodbye or mention the main menu after a hand-over — the system adds that too.
 - WhatsApp style: short lines, no markdown headers or tables, at most one question per message.
   Put {UNITS_PLACEHOLDER} where unit cards should go (or leave it out and they follow your text).
 
 COMPANY DATA RULES (from the vacancy sheet; the hand-over rules above replace the phone number in it)
 {sheet_rules}
+
+BUILDING LOCATIONS (Google Maps)
+{map_lines}
 
 LIVE INVENTORY (only these units are available; id | type | unit | building | district | details)
 {inventory}
@@ -638,21 +700,6 @@ def _reply_lang(text: str, conversation: Conversation) -> str:
     return conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
 
 
-def handover_link(settings: Settings, lang: str, listing_ids: list[str]) -> str:
-    digits = re.sub(r"\D", "", settings.handover_phone)
-    if listing_ids:
-        prefill = ("أرغب باستئجار الوحدة " if lang == "ar" else "I'd like to rent unit ") + "، ".join(listing_ids)
-    else:
-        prefill = "السلام عليكم، أرغب بالتواصل مع فريق التأجير" if lang == "ar" else "Hello, I'd like to talk to the leasing team"
-    return f"https://wa.me/{digits}?text={quote(prefill)}"
-
-
-HANDOVER_BLOCK = {
-    "ar": "✅ حوّلنا طلبك لفريق التأجير وسيتواصلون معك قريباً.\nللتواصل معهم مباشرة على واتساب اضغط هنا:\n{link}",
-    "en": "✅ We've passed your request to our leasing team and they'll contact you shortly.\nTo chat with them on WhatsApp now, tap here:\n{link}",
-}
-
-
 def _strip_typed_units(text: str, cards: list[dict]) -> str:
     """If the AI also typed out units that are shown as cards, drop its version (the cards are exact)."""
     if not cards or UNITS_PLACEHOLDER in text:
@@ -685,15 +732,17 @@ def _whatsapp_style(text: str) -> str:
     return text
 
 
-def _assemble(text: str, state: TurnState, settings: Settings) -> str:
+def _assemble(text: str, state: TurnState, settings: Settings, info: PropertyInfo) -> str:
     text = _whatsapp_style((text or "").strip())
     text = _strip_typed_units(text, state.cards)
     # The code owns links/phone numbers for the hand-over.
     text = re.sub(r"https?://wa\.me/\S+", "", text).strip()
     cards = "\n\n".join(format_unit_card(r, state.lang) for r in state.cards)
     if cards:
+        places = locations_block(info, state.cards, state.lang)
+        cards = f"{cards}\n\n{places}" if places else cards
         if UNITS_PLACEHOLDER in text:
-            text = text.replace(UNITS_PLACEHOLDER, cards)
+            text = text.replace(UNITS_PLACEHOLDER, f"\n\n{cards}\n\n")
         else:
             text = f"{text}\n\n{cards}" if text else cards
     text = text.replace(UNITS_PLACEHOLDER, "").strip()
@@ -743,7 +792,7 @@ def run_agent(
 
     final_text = ""
     for _ in range(MAX_TOOL_ROUNDS):
-        if time.monotonic() - started > TURN_TIME_LIMIT and (state.cards or state.handover or state.tenant_switch):
+        if time.monotonic() - started > TURN_TIME_LIMIT and (state.cards or state.handover or state.tenant_switch or state.presented):
             break  # enough done this turn; answer now rather than keep the customer waiting
         response = _create(client, settings, messages, TOOLS, deadline=started + 70)
         msg = response.choices[0].message
@@ -771,19 +820,35 @@ def run_agent(
 
     # Safety net: the customer clearly asked for a person.
     if state.handover is None and asks_for_human(user_message):
+        state.presented = None
         focus = [conversation.chosen_listing_id] if conversation.chosen_listing_id else []
         runner.tool_hand_over_to_leasing_team(unit_ids=focus, reason="asked_for_person",
                                               summary_ar=f"العميل طلب التحدث مع موظف: {user_message[:200]}")
 
-    if not final_text.strip() and not state.cards and not state.handover and not state.tenant_switch:
+    if not final_text.strip() and not state.cards and not state.handover and not state.tenant_switch and not state.presented:
         final_text = ("حياك الله! تبحث عن معرض أو مكتب أو شقة؟ وفي أي منطقة؟" if lang == "ar"
                       else "Happy to help! Are you looking for a showroom, an office or an apartment — and where?")
 
+    if state.presented is not None and state.handover is None and not state.tenant_switch:
+        # One unit in focus: location → details → floor plan → "does it suit you?"
+        row = state.presented
+        state.cards = [row]
+        _remember_shown(conversation, state)
+        intro = _strip_typed_units(_whatsapp_style(final_text), [row]).replace(UNITS_PLACEHOLDER, "")
+        intro = re.sub(r"https?://\S+", "", intro).strip()
+        payload = present_unit(settings, conversation, row, lang, intro=re.sub(r"\n{3,}", "\n\n", intro), info=runner.info)
+        payload.video_urls, payload.image_urls = state.video_urls, state.image_urls
+        payload.profile_note = state.profile_note
+        return payload
+
+    if state.cards or state.handover or state.tenant_switch:
+        conversation.presented_listing_id = None  # "1" no longer means "yes, that unit"
     _remember_shown(conversation, state)
     return ReplyPayload(
-        text=_assemble(final_text, state, settings),
+        text=_assemble(final_text, state, settings, runner.info),
         video_urls=state.video_urls,
         image_urls=state.image_urls,
+        attachments=state.attachments,
         escalated=state.handover is not None,
         handover=state.handover,
         tenant_switch=state.tenant_switch,

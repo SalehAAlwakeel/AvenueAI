@@ -13,3 +13,25 @@ os.environ.setdefault("DATABASE_URL", f"sqlite:///{_db.name}")
 os.environ.setdefault("CRM_PASSWORD", "crm-pass")
 os.environ.setdefault("VOICE_API_KEY", "voice-key")
 os.environ.setdefault("ELEVENLABS_WEBHOOK_SECRET", "el-secret")
+os.environ.setdefault("UPLOADS_DIR", tempfile.mkdtemp())
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _database():
+    from app.database import init_db
+
+    init_db()
+
+
+@pytest.fixture(autouse=True)
+def tracking_sends(monkeypatch):
+    """Updates to tenants go through here; never the real WhatsApp."""
+    import app.request_tracking as tracking
+
+    sent = []
+    monkeypatch.setattr(tracking, "send_text_message_sync", lambda settings, to, body: sent.append((to, body)))
+    monkeypatch.setattr(tracking, "send_template_message_sync",
+                        lambda settings, to, name, lang, params: sent.append((to, f"TEMPLATE {name} {lang} {params}")))
+    return sent

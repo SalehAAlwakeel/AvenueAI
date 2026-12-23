@@ -28,11 +28,11 @@ def _page(client, path):
 # ---------------------------------------------------------------------------
 def test_unregistered_tenant_report_via_menu_shows_in_crm(client, settings, sends):
     wa = "966522220001"
-    for t in ["السلام عليكم", "1", "1", "منيرة سعد – صالح أفنيو – شقة 8", "1", "تسريب مياه في المطبخ"]:
+    for t in ["السلام عليكم", "1", "1", "1", "منيرة سعد – صالح أفنيو – شقة 8 – 0522220001", "تسريب مياه في المطبخ"]:
         _wa_post(client, wa, t)
-    assert "تم تسجيل بلاغك" in sends[-1][1]
+    assert "سوف يتم تحويل طلبك إلى القسم المختص" in sends[-1][1]
     page = _page(client, "/crm/requests")
-    assert "تسريب مياه في المطبخ" in page and "منيرة سعد – صالح أفنيو – شقة 8" in page and "عطل/صيانة" in page or "صيانة" in page
+    assert "تسريب مياه في المطبخ" in page and "منيرة سعد" in page and "صالح أفنيو · شقة 8" in page and "عطل / صيانة" in page
 
 
 def test_registered_tenant_inquiry_shows_on_requests_and_tenant_page(client, settings, sends):
@@ -43,9 +43,9 @@ def test_registered_tenant_inquiry_shows_on_requests_and_tenant_page(client, set
     db.commit()
     tid = t.id
     db.close()
-    for m in ["مرحبا", "1", "1", "2", "متى موعد تجديد العقد؟"]:
+    for m in ["مرحبا", "1", "1", "2", "1", "متى موعد تجديد العقد؟"]:
         _wa_post(client, wa, m)
-    assert "تم تسجيل استفسارك" in sends[-1][1]
+    assert "رقم الطلب: #" in sends[-1][1]
     assert "متى موعد تجديد العقد؟" in _page(client, "/crm/requests")
     assert "متى موعد تجديد العقد؟" in _page(client, f"/crm/tenant/{tid}")
 
@@ -54,29 +54,32 @@ def test_tenant_problem_in_first_message_is_saved_even_without_name(client, sett
     wa = "966522220003"
     _wa_post(client, wa, "الكهرباء مقطوعة في معرضي")
     _wa_post(client, wa, "1")  # Arabic
-    assert "سجّلنا ملاحظتك برقم #" in sends[-1][1]
+    assert "سجّلناه برقم #" in sends[-1][1]
     page = _page(client, "/crm/requests")
     assert "الكهرباء مقطوعة في معرضي" in page  # saved before they send their details
-    _wa_post(client, wa, "عبدالله – عزيزه أفنيو – معرض 4")
-    assert "تم تسجيل بلاغك" in sends[-1][1]
-    assert "عبدالله – عزيزه أفنيو – معرض 4" in _page(client, "/crm/requests")
+    _wa_post(client, wa, "عبدالله – عزيزه أفنيو – معرض 4 – 0522220003")
+    assert "سوف يتم تحويل طلبك إلى القسم المختص" in sends[-1][1]  # not asked for the problem again
+    assert "عزيزه أفنيو · معرض 4" in _page(client, "/crm/requests")
 
 
 def test_tenant_free_text_at_tenant_menu_is_saved(client, settings, sends):
     wa = "966522220004"
-    for m in ["hello", "2", "1", "Ali Hassan – Olaya Avenue – Office 16"]:
+    for m in ["hello", "2", "1"]:
         _wa_post(client, wa, m)
     _wa_post(client, wa, "The office door lock is broken")
-    assert "#" in sends[-1][1]
+    assert "logged it as #" in sends[-1][1] and "Tenant name" in sends[-1][1]
     assert "The office door lock is broken" in _page(client, "/crm/requests")
 
 
 def test_website_tenant_problem_is_saved(client, settings, use_ai, sends):
     use_ai(FakeAI([{"tools": [("start_tenant_services", {})]}, {"text": "نأسف لذلك!"}]))
     r = client.post("/api/chat", json={"session_id": "webtenant001", "message": "أنا مستأجر عندكم والمكيف خربان، جوالي 0551112233"})
-    assert r.status_code == 200 and "سجّلنا طلبك برقم #" in r.json()["reply"]
+    assert r.status_code == 200 and "سجّلناه برقم #" in r.json()["reply"]
     page = _page(client, "/crm/requests")
-    assert "والمكيف خربان" in page and "من الموقع" in page and "966551112233" in page
+    assert "والمكيف خربان" in page and "966551112233" in page
+    r = client.post("/api/chat", json={"session_id": "webtenant001", "message": "شركة النور\nالعليا أفنيو\nمكتب 7\n0551112233"})
+    assert "سوف يتم تحويل طلبك إلى القسم المختص" in r.json()["reply"]
+    assert "شركة النور" in _page(client, "/crm/requests")
 
 
 # ---------------------------------------------------------------------------

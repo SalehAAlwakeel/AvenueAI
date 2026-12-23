@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from sqlalchemy import select
@@ -10,8 +10,10 @@ from sqlalchemy.orm import Session
 from app.ai import generate_reply
 from app.crm import record_inquiry
 from app.handover import team_alert_text
-from app.intake import handle_intake, tenant_menu_for
-from app.models import Message
+from app.intake import TEXT, finish, handle_intake, tenant_menu_for
+from app.models import Conversation, Message, TenantRequest
+from app.request_tracking import department_alert_text, get_setting
+from app.timeutil import utcnow
 from app.config import Settings, get_settings
 from app.database import (
     SessionLocal,
@@ -21,6 +23,7 @@ from app.database import (
 )
 from app.whatsapp import (
     extract_incoming_messages,
+    send_document_message,
     send_image_message,
     send_text_message,
     send_video_message,
@@ -62,12 +65,71 @@ async def notify_leasing_team(settings: Settings, wa_id: str | None, name: str |
         logger.warning("Could not alert the leasing team about %s (24-hour window?)", wa_id)
 
 
+async def notify_department(settings: Settings, request_id: int) -> None:
+    """Alert the maintenance / tenant-services number set in the CRM (if any) about a new request."""
+    db = SessionLocal()
+    try:
+        number = re.sub(r"\D", "", get_setting(db, "department_phone"))
+        item = db.get(TenantRequest, request_id)
+        body = department_alert_text(settings, item) if number and item else None
+    finally:
+        db.close()
+    if body:
+        try:
+            await send_text_message(settings, number, body)
+        except Exception:
+            logger.warning("Could not alert the department about request %s (24-hour window?)", request_id)
+
+
+async def end_idle_chats(settings: Settings) -> int:
+    """End chats whose customer didn't answer the thank-you message (no main menu asked for)."""
+    cutoff = utcnow() - timedelta(minutes=settings.closing_minutes)
+    db = SessionLocal()
+    try:
+        ids = list(db.scalars(select(Conversation.wa_id).where(
+            Conversation.intake_stage == "closing", Conversation.closing_at < cutoff).limit(100)))
+    finally:
+        db.close()
+    ended = 0
+    for wa_id in ids:
+        async with _lock_for(wa_id):
+            db = SessionLocal()
+            try:
+                conversation = db.scalar(select(Conversation).where(Conversation.wa_id == wa_id))
+                if not conversation or conversation.intake_stage != "closing" or not conversation.closing_at or conversation.closing_at >= cutoff:
+                    continue  # they wrote again in the meantime
+                recent = utcnow() - conversation.closing_at < timedelta(hours=23)
+                conversation.intake_stage = "closed"
+                lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
+                tell = wa_id.isdigit() and recent
+                if tell:
+                    save_message(db, wa_id, "assistant", TEXT["ended"][lang])
+                db.commit()
+                ended += 1
+                if tell:
+                    await send_text_message(settings, wa_id, TEXT["ended"][lang])
+            except Exception:
+                logger.exception("Could not end the chat with %s", wa_id)
+                db.rollback()
+            finally:
+                db.close()
+    return ended
+
+
+async def idle_chat_loop(settings: Settings) -> None:
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await end_idle_chats(settings)
+        except Exception:
+            logger.exception("Ending idle chats failed; will try again")
+
+
 def _idle_hours(db, wa_id: str) -> float | None:
     last = db.scalar(select(Message.created_at).where(Message.wa_id == wa_id).order_by(Message.created_at.desc()).limit(1))
     if not last:
         return None
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    return max(0.0, (now - last).total_seconds() / 3600)
+    return max(0.0, (utcnow() - last).total_seconds() / 3600)
 
 
 async def process_incoming_message(settings: Settings, incoming: dict) -> None:
@@ -93,6 +155,8 @@ async def _process(settings: Settings, incoming: dict) -> None:
         idle = _idle_hours(db, wa_id)
         logger.info("WA in %s stage=%s role=%s event=%s text=%r", wa_id, conversation.intake_stage,
                     conversation.intake_role, incoming.get("event"), (text or "")[:60])
+
+        db.commit()  # never hold the database during a slow step, or other customers get no answer
 
         # Voice notes → text, then handled like a typed message.
         if is_voice and media_id:
@@ -140,12 +204,15 @@ async def _process(settings: Settings, incoming: dict) -> None:
             await send_text_message(settings, wa_id, menu_reply.text)
             sent_reply = True
             logger.info("WA out %s menu stage=%s", wa_id, conversation.intake_stage)
+            if menu_reply.request_id:
+                await notify_department(settings, menu_reply.request_id)
             return
         if media_id and not text:
             db.commit()
             return
 
         history = get_recent_messages(db, wa_id, limit=24)
+        db.commit()  # release the database before the AI call
         # The AI call is slow (seconds): run it off the event loop so other customers aren't blocked.
         payload = await asyncio.to_thread(
             generate_reply, settings, history[:-1], text, conversation, False, "whatsapp", ai_lang
@@ -153,8 +220,11 @@ async def _process(settings: Settings, incoming: dict) -> None:
 
         reply_text = payload.text
         if payload.tenant_switch:
-            menu_text = tenant_menu_for(db, conversation, wa_id)
+            menu_text = tenant_menu_for(db, conversation, wa_id, text)
             reply_text = f"{reply_text}\n\n{menu_text}".strip() if reply_text else menu_text
+        elif payload.handover:
+            lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
+            reply_text = finish(conversation, reply_text, lang)
 
         save_message(db, wa_id, "assistant", reply_text)
         lead = None
@@ -164,7 +234,7 @@ async def _process(settings: Settings, incoming: dict) -> None:
         if payload.handover:
             notes.append("تم التحويل لفريق التأجير" + (f": {payload.handover.get('summary')}" if payload.handover.get("summary") else ""))
         try:
-            lead = record_inquiry(
+            lead = None if payload.tenant_switch else record_inquiry(
                 db,
                 settings,
                 contact_key=wa_id,
@@ -192,6 +262,15 @@ async def _process(settings: Settings, incoming: dict) -> None:
                 await send_image_message(settings, wa_id, image_url)
             except Exception:
                 logger.exception("Failed to send image %s to %s", image_url, wa_id)
+
+        for item in payload.attachments or []:  # floor plans
+            try:
+                if item["kind"] == "document":
+                    await send_document_message(settings, wa_id, item["url"], item["filename"])
+                else:
+                    await send_image_message(settings, wa_id, item["url"])
+            except Exception:
+                logger.exception("Failed to send floor plan %s to %s", item.get("filename"), wa_id)
 
         await send_text_message(settings, wa_id, reply_text)
         sent_reply = True

@@ -89,6 +89,34 @@ async def send_video_message(settings: Settings, to: str, video_url: str, captio
             response.raise_for_status()
 
 
+async def send_document_message(settings: Settings, to: str, url_link: str, filename: str) -> None:
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(
+            f"{GRAPH_API_BASE}/{settings.whatsapp_phone_number_id}/messages",
+            headers={"Authorization": f"Bearer {settings.whatsapp_access_token}", "Content-Type": "application/json"},
+            json={"messaging_product": "whatsapp", "to": to, "type": "document",
+                  "document": {"link": url_link, "filename": filename}},
+        )
+        if response.is_error:
+            logger.error("WhatsApp document send failed: %s %s", response.status_code, response.text)
+            response.raise_for_status()
+
+
+def send_template_message_sync(settings: Settings, to: str, name: str, lang: str, params: list[str]) -> None:
+    """Approved template: the only kind of message WhatsApp delivers after 24 hours of silence."""
+    response = httpx.post(
+        f"{GRAPH_API_BASE}/{settings.whatsapp_phone_number_id}/messages",
+        headers={"Authorization": f"Bearer {settings.whatsapp_access_token}", "Content-Type": "application/json"},
+        json={"messaging_product": "whatsapp", "to": to, "type": "template", "template": {
+            "name": name, "language": {"code": lang},
+            "components": [{"type": "body", "parameters": [{"type": "text", "text": p} for p in params]}]}},
+        timeout=30.0,
+    )
+    if response.is_error:
+        logger.error("WhatsApp template send failed: %s %s", response.status_code, response.text)
+        response.raise_for_status()
+
+
 def extract_incoming_messages(payload: dict) -> list[dict]:
     messages: list[dict] = []
     now = int(time.time())

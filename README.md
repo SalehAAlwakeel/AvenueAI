@@ -159,3 +159,31 @@ The menu (language → tenant/renter → type) is still shown for greetings; a c
 question is answered directly instead of being sent back to the menu.
 
 Tests: `pytest` (the AI is replaced by a scripted stand-in in `tests/test_agent.py`).
+
+## Customer journey (as asked by management)
+
+**Renting:** pick a unit → Google Maps location → details and floor plan → "does it suit you?" → leasing team.
+Map links and floor plans are entered by the team in the CRM under **المباني والمساقط** (`/crm/buildings`);
+nothing is sent for a building that has none.
+
+**Tenants:** maintenance / inquiry → tenant name (as in the lease), building, unit, contact number → the request
+→ "will be passed to the relevant department" with a number and the time received.
+
+**Ending:** every completed path ends with a thank-you and "send 1 for the main menu". Without an answer the
+chat ends by itself after `CLOSING_MINUTES` (10).
+
+## Request follow-up and SLA
+
+`/crm/requests` records three times in Riyadh time: received, responded (**تمت الاستجابة**) and closed
+(**إنهاء الطلب**). Both buttons message the tenant on WhatsApp; closing also thanks them and asks for a 1–5 rating.
+Targets (hours, around the clock) and the department's WhatsApp number are edited on the same page.
+Defaults: maintenance 4 h / 48 h, other requests 24 h / 72 h.
+
+WhatsApp only allows free messages within 24 hours of the tenant's last one. After that the CRM shows a
+ready-made message to send by hand, or uses these templates once Meta approves them
+(category *Utility*, languages `ar` and `en`, one variable = request number):
+
+* `request_responded`: مرحباً، تمت الاستجابة لطلبك رقم {{1}} لدى بيت المنهاج، وفريقنا يعمل عليه الآن. شكراً لتواصلك معنا.
+* `request_closed`: مرحباً، تم إنهاء طلبك رقم {{1}} لدى بيت المنهاج. شكراً لتواصلك معنا، ونسعد بتقييمك للخدمة: أرسل رقماً من 1 إلى 5.
+
+Then: `fly secrets set WA_TEMPLATE_RESPONDED=request_responded WA_TEMPLATE_CLOSED=request_closed`

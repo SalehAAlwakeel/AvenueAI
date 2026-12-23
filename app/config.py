@@ -53,11 +53,20 @@ class Settings(BaseSettings):
         "موظف,بشري,مدير,اتصل,تواصل مع موظف"
     )
 
+    # Minutes without an answer after the thank-you message before the chat ends by itself.
+    closing_minutes: int = 10
+    # Floor plans uploaded in the CRM (on the Fly volume, next to the database)
+    uploads_dir: str = "data/uploads"
+    # Approved WhatsApp templates (ar + en), used when the tenant's last message is older than 24 hours.
+    # {{1}} = request number. Empty = the CRM offers a ready-made message to send by hand instead.
+    wa_template_responded: str = ""
+    wa_template_closed: str = ""
+
     # --- CRM / shared-brain settings ---------------------------------------
     crm_username: str = "admin"
     crm_password: str = ""  # CRM dashboard is disabled until this is set
     # Website origins allowed to call /api/chat (comma-separated)
-    allowed_origins: str = "https://bait-alminhaj.netlify.app"
+    allowed_origins: str = "https://avenue.sa,https://www.avenue.sa,https://bait-alminhaj.netlify.app"
     # Shared secret for ElevenLabs tool calls (sent as X-Api-Key or Bearer token)
     voice_api_key: str = ""
     # ElevenLabs post-call webhook secret (optional but recommended)

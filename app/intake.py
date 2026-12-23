@@ -1,26 +1,36 @@
-"""WhatsApp welcome menu.
+"""WhatsApp welcome menu (also used on the website once a chat reaches a menu step).
 
 1. Language (Arabic / English)
 2. Current tenant, or looking to rent?
-   • Rent  → showroom / office / apartment → available units are sent → normal assistant takes over
-   • Tenant → (registered by phone, or asked for name + building + unit)
-              → report an issue  or  send an inquiry (text only; the team follows up for details)
-              → saved as a request in the CRM with a reference number
+   • Rent   → showroom / office / apartment → available units → the assistant takes over
+              (location → details and floor plan → "does it suit you?" → leasing team)
+   • Tenant → maintenance or inquiry
+              → tenant name (as in the lease), building, unit number, contact number
+              → "please tell us your request" → saved in the CRM with number, date and time
+3. Every completed path ends with a thank-you and "send 1 for the main menu".
+   With no answer the chat ends by itself after a few minutes (settings.closing_minutes).
 
 Send 0 / "menu" / "القائمة" at any time to return to the main menu.
 """
 
 import re
+from datetime import timedelta
+
 from sqlalchemy.orm import Session
 
+from app import tenant_details
 from app.ai import apply_listing_state
 from app.config import Settings
 from app.crm import find_tenant
+from app.handover import THANK_YOU
 from app.i18n import detect_lang, is_lang_ambiguous
 from app.query_classifier import is_greeting_message
 from app.listings import load_live_listings
-from app.models import Conversation, Tenant, TenantRequest
+from app.models import Conversation, TenantRequest
+from app.presentation import locations_block
+from app.property_info import load_property_info
 from app.reply_layer import ReplyPayload, build_cards_reply, build_ask_district_for_type, reset_flow
+from app.timeutil import fmt_in_arabic, utcnow
 
 MENU_WORDS = {"0", "٠", "menu", "main menu", "start", "restart", "القائمة", "قائمة", "القائمه", "رجوع", "البداية", "ابدأ"}
 
@@ -37,33 +47,65 @@ TEXT = {
         "ar": "ما نوع العقار الذي تبحث عنه؟\n1️⃣ معرض\n2️⃣ مكتب\n3️⃣ شقة سكنية",
         "en": "What are you looking for?\n1️⃣ Showroom\n2️⃣ Office\n3️⃣ Apartment",
     },
+    "tenant_type": {
+        "ar": "أهلاً بك 🌟\nاختر الخدمة:\n1️⃣ طلب صيانة أو الإبلاغ عن عطل\n2️⃣ استفسار أو طلب آخر\n\n(للقائمة الرئيسية أرسل 0)",
+        "en": "Welcome 🌟\nChoose a service:\n1️⃣ Maintenance request or report a fault\n2️⃣ Inquiry or another request\n\n(Send 0 for the main menu)",
+    },
     "tenant_id": {
-        "ar": "أهلاً بك 🌟 فضلاً اكتب اسمك واسم المبنى ورقم الوحدة.\nمثال: محمد أحمد – العليا أفنيو – مكتب 16",
-        "en": "Welcome 🌟 Please type your name, the building and your unit number.\nExample: Mohammed Ahmed – Olaya Avenue – Office 16",
+        "ar": "فضلاً يرجى تزويدنا بالبيانات التالية:\n• اسم المستأجر (الشخص أو الشركة كما في عقد الإيجار)\n• المبنى\n• رقم الوحدة\n• رقم التواصل",
+        "en": "Please provide the following:\n• Tenant name (person or company, as in the lease)\n• Building\n• Unit number\n• Contact number",
     },
-    "tenant_menu": {
-        "ar": "{hello}\nاختر الخدمة:\n1️⃣ الإبلاغ عن عطل أو مشكلة\n2️⃣ استفسار أو طلب\n\n(للقائمة الرئيسية أرسل 0)",
-        "en": "{hello}\nChoose a service:\n1️⃣ Report a problem or something broken\n2️⃣ Send an inquiry or request\n\n(Send 0 for the main menu)",
+    "tenant_id_pending": {
+        "ar": "وصلنا طلبك وسجّلناه برقم #{id} ✅\n\n",
+        "en": "We've received your request and logged it as #{id} ✅\n\n",
     },
-    "tenant_issue": {
-        "ar": "فضلاً اكتب وصفاً مختصراً لما حدث (مثال: تسريب مياه في دورة المياه).",
-        "en": "Please write a short description of what happened (e.g. water leak in the bathroom).",
+    "tenant_missing": {
+        "ar": "شكراً لك. بقي فقط:\n{fields}",
+        "en": "Thank you. We only still need:\n{fields}",
     },
-    "tenant_inquiry": {
-        "ar": "تفضل، اكتب استفسارك أو طلبك وسيصل مباشرة لفريقنا.",
-        "en": "Please type your inquiry or request and it will go straight to our team.",
+    "tenant_same": {
+        "ar": "هل الطلب لنفس البيانات المسجلة لدينا؟\n{details}\n\n1️⃣ نعم\n2️⃣ لا، بيانات أخرى",
+        "en": "Is this request for the details we already have?\n{details}\n\n1️⃣ Yes\n2️⃣ No, different details",
     },
-    "logged": {
-        "ar": "✅ تم تسجيل {what} برقم #{id} وسيتواصل معك فريقنا قريباً.\n\nلإضافة بلاغ آخر أرسل 1، لاستفسار آخر أرسل 2، وللقائمة الرئيسية أرسل 0.",
-        "en": "✅ Your {what} has been logged as #{id} and our team will contact you soon.\n\nSend 1 to report another issue, 2 for another inquiry, or 0 for the main menu.",
+    "tenant_request_maintenance": {
+        "ar": "شكراً لك ✅\nيرجى تزويدنا بطلبك (مثال: تسريب مياه في دورة المياه).",
+        "en": "Thank you ✅\nPlease tell us your request (e.g. water leak in the bathroom).",
+    },
+    "tenant_request_inquiry": {
+        "ar": "شكراً لك ✅\nيرجى تزويدنا بطلبك أو استفسارك.",
+        "en": "Thank you ✅\nPlease tell us your request or question.",
+    },
+    "request_done": {
+        "ar": "✅ سوف يتم تحويل طلبك إلى القسم المختص للتواصل معك.\nرقم الطلب: #{id}\nوقت الاستلام: {time}",
+        "en": "✅ Your request will be passed to the relevant department, who will contact you.\nRequest number: #{id}\nReceived: {time}",
+    },
+    "request_added": {
+        "ar": "✅ أضفنا رسالتك إلى طلبك رقم #{id}.",
+        "en": "✅ We've added your message to request #{id}.",
     },
     "text_only": {
         "ar": "فضلاً اكتب طلبك نصاً فقط ✍️ وسيتواصل معك فريقنا لاحقاً لأي تفاصيل إضافية.",
         "en": "Please type your request as text only ✍️ Our team will contact you later for any extra details.",
     },
-    "tenant_id_again": {
-        "ar": "حتى نوصل طلبك للفريق، فضلاً اكتب اسمك واسم المبنى ورقم الوحدة في رسالة واحدة ✍️\nمثال: محمد أحمد – العليا أفنيو – مكتب 16\n(للقائمة الرئيسية أرسل 0)",
-        "en": "So we can pass your request to the team, please type your name, the building and your unit number in one message ✍️\nExample: Mohammed Ahmed – Olaya Avenue – Office 16\n(Send 0 for the main menu)",
+    "youre_welcome": {
+        "ar": "العفو 🌟 نسعد بخدمتك في أي وقت.",
+        "en": "You're welcome 🌟 We're happy to help any time.",
+    },
+    "closing_hint": {
+        "ar": "للرجوع للقائمة الرئيسية أرسل 1، أو اكتب سؤالك مباشرة.",
+        "en": "Send 1 for the main menu, or just type your question.",
+    },
+    "ended": {
+        "ar": "تم إنهاء المحادثة. نسعد بخدمتك في أي وقت، فقط أرسل لنا رسالة جديدة 🌟",
+        "en": "This chat has ended. We're happy to help any time, just send us a new message 🌟",
+    },
+    "rated": {
+        "ar": "شكراً لتقييمك 🌟 نسعد بخدمتك دائماً.",
+        "en": "Thank you for your rating 🌟 We're always happy to help.",
+    },
+    "rated_low": {
+        "ar": "نعتذر أن الخدمة لم تكن بالمستوى المطلوب 🙏 وصل تقييمك لفريقنا وسنعمل على التحسين.",
+        "en": "We're sorry the service fell short 🙏 Your rating has reached our team and we'll work to improve.",
     },
     "welcome_back": {
         "ar": "حياك الله من جديد 👋\nكيف نقدر نخدمك؟\n1️⃣ أنا مستأجر حالي لدى بيت المنهاج\n2️⃣ أبحث عن عقار للإيجار",
@@ -72,14 +114,6 @@ TEXT = {
     "renter_media": {
         "ar": "وصلني المرفق 👍 فضلاً اكتب طلبك نصاً (أو أرسل رسالة صوتية) وأخدمك مباشرة.",
         "en": "Got your attachment 👍 Please type your request (or send a voice note) and I'll help right away.",
-    },
-    "logged_pending": {
-        "ar": "شكراً لك 🌟\n✅ تم تسجيل {what} برقم #{id} وسيتواصل معك فريقنا قريباً.\n\nلإضافة بلاغ آخر أرسل 1، لاستفسار آخر أرسل 2، وللقائمة الرئيسية أرسل 0.",
-        "en": "Thank you 🌟\n✅ Your {what} has been logged as #{id} and our team will contact you soon.\n\nSend 1 to report another issue, 2 for another inquiry, or 0 for the main menu.",
-    },
-    "tenant_id_pending": {
-        "ar": "أهلاً بك 🌟 سجّلنا ملاحظتك برقم #{id} ✅\nوحتى يتواصل معك الفريق بسرعة، فضلاً اكتب اسمك واسم المبنى ورقم الوحدة.\nمثال: محمد أحمد – العليا أفنيو – مكتب 16",
-        "en": "Welcome 🌟 We've logged your message as #{id} ✅\nSo the team can reach you quickly, please type your name, the building and your unit number.\nExample: Mohammed Ahmed – Olaya Avenue – Office 16",
     },
     "none_of_type": {
         "ar": "لا توجد حالياً {kind} متاحة. اختر نوعاً آخر:\n1️⃣ معرض\n2️⃣ مكتب\n3️⃣ شقة سكنية",
@@ -93,6 +127,12 @@ TEXT = {
         "ar": "\n\nلتضييق البحث اكتب الحي أو المساحة أو الميزانية، أو أرسل 0 للقائمة الرئيسية.",
         "en": "\n\nTo narrow down, type a district, size or budget, or send 0 for the main menu.",
     },
+}
+FIELD_LABELS = {
+    "name": {"ar": "• اسم المستأجر", "en": "• Tenant name"},
+    "building": {"ar": "• المبنى", "en": "• Building"},
+    "unit": {"ar": "• رقم الوحدة", "en": "• Unit number"},
+    "contact": {"ar": "• رقم التواصل", "en": "• Contact number"},
 }
 KIND = {
     "showroom": {"ar": "المعارض", "en": "showrooms"},
@@ -165,32 +205,118 @@ def _is_substantive(text: str) -> bool:
     return len(t.split()) >= 3 or _has_any(t, RENTER_WORDS + TENANT_WORDS)
 
 
-def _tenant_entry(db: Session, conversation: Conversation, wa_id: str, lang: str, pending: str | None = None) -> ReplyPayload:
-    """Switch to tenant services; a problem the tenant already described is logged without asking twice."""
-    conversation.intake_role = "tenant"
-    tenant = find_tenant(db, wa_id)
-    if pending:
-        category = "maintenance" if _has_any(pending, ISSUE_WORDS) else "inquiry"
-        if tenant:
-            item = _log_request(db, conversation, tenant, wa_id, category, pending)
-            conversation.intake_stage = "tenant_menu"
-            what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
-            return _pay(_tenant_hello(tenant, conversation, lang) + "\n" + TEXT["logged"][lang].format(what=what, id=item.id))
-        # Save it in the CRM right away, so it isn't lost if they never send their details.
-        item = _log_request(db, conversation, None, wa_id, category, pending)
-        conversation.pending_request = f"req:{item.id}"
-        conversation.intake_stage = "tenant_id"
-        return _pay(TEXT["tenant_id_pending"][lang].format(id=item.id))
-    if tenant:
-        conversation.intake_stage = "tenant_menu"
-        return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
+RENTING_PHRASES = ["ابي استأجر", "أبي أستأجر", "ابي استاجر", "ابغى استأجر", "أبغى أستأجر", "ابحث عن", "أبحث عن", "للايجار", "للإيجار",
+                   "want to rent", "looking to rent", "looking for"]
+
+
+def _is_tenant_message(text: str) -> bool:
+    return _has_any(text, TENANT_WORDS) and not _has_any(text, RENTING_PHRASES)
+
+
+_IDENTITY_WORDS = set("""انا أنا مستأجر مستاجر مستأجرة حالي حالياً عندكم لديكم لدى معكم عند في من شركة بيت المنهاج السلام عليكم مرحبا هلا
+i i'm im am a an the current existing tenant of yours your you with from at hi hello bait al-minhaj""".split())
+
+
+def _describes_request(text: str) -> bool:
+    """False for "أنا مستأجر عندكم": that says who they are, not what they need."""
+    words = [w for w in re.sub(r"[^\w\s'\-]", " ", (text or "").lower()).split() if w not in _IDENTITY_WORDS]
+    return len(words) >= 2 or (bool(words) and _has_any(text, ISSUE_WORDS))
+
+
+def _wa_number(wa_id: str) -> str | None:
+    """The WhatsApp number itself (website chats have no number)."""
+    return wa_id if wa_id.isdigit() else None
+
+
+def _known_details(db: Session, conversation: Conversation, wa_id: str) -> dict:
+    """Details given earlier in this chat, or the tenant registered with this number."""
+    details = tenant_details.load(conversation.tenant_details)
+    if not tenant_details.missing(details):
+        return details
+    tenant = find_tenant(db, _wa_number(wa_id))
+    if tenant and tenant.name and tenant.building and tenant.unit:
+        return {"name": tenant.name, "building": tenant.building, "unit": tenant.unit, "contact": tenant.phone or wa_id}
+    return {}
+
+
+def _ask_details(db: Session, conversation: Conversation, wa_id: str, lang: str, prefix: str = "") -> ReplyPayload:
+    known = _known_details(db, conversation, wa_id)
+    if known:
+        conversation.tenant_details = tenant_details.dump(known)
+        conversation.intake_stage = "tenant_same"
+        return _pay(prefix + TEXT["tenant_same"][lang].format(details=tenant_details.summary(known)))
+    conversation.tenant_details = None
     conversation.intake_stage = "tenant_id"
-    return _pay(TEXT["tenant_id"][lang])
+    return _pay(prefix + TEXT["tenant_id"][lang])
 
 
-def tenant_menu_for(db: Session, conversation: Conversation, wa_id: str) -> str:
+def _tenant_entry(db: Session, conversation: Conversation, wa_id: str, lang: str, pending: str | None = None) -> ReplyPayload:
+    """Switch to tenant services; a problem the tenant already described is saved at once, never asked twice."""
+    conversation.intake_role = "tenant"
+    conversation.presented_listing_id = None
+    if not pending or not _describes_request(pending):
+        conversation.intake_stage = "tenant_type"
+        return _pay(TEXT["tenant_type"][lang])
+    conversation.tenant_category = "maintenance" if _has_any(pending, ISSUE_WORDS) else "inquiry"
+    item = _log_request(db, conversation, wa_id, pending)
+    conversation.pending_request = f"req:{item.id}"
+    return _ask_details(db, conversation, wa_id, lang, prefix=TEXT["tenant_id_pending"][lang].format(id=item.id))
+
+
+def tenant_menu_for(db: Session, conversation: Conversation, wa_id: str, text: str | None = None) -> str:
     """Used when the assistant realises it is talking to an existing tenant."""
-    return _tenant_entry(db, conversation, wa_id, _lang(conversation)).text
+    return _tenant_entry(db, conversation, wa_id, _lang(conversation), pending=text).text
+
+
+def _details_complete(db: Session, conversation: Conversation, wa_id: str, lang: str) -> ReplyPayload:
+    """Name, building, unit and contact are known: finish the pending request, or ask for the request."""
+    pending = conversation.pending_request or ""
+    if pending.startswith("req:"):
+        conversation.pending_request = None
+        item = db.get(TenantRequest, int(pending[4:])) if pending[4:].isdigit() else None
+        if item is not None:
+            _set_details(item, conversation, db, wa_id)
+            return _request_done(conversation, item, lang)
+    conversation.intake_stage = "tenant_request"
+    category = conversation.tenant_category or "inquiry"
+    return _pay(TEXT[f"tenant_request_{'maintenance' if category == 'maintenance' else 'inquiry'}"][lang])
+
+
+def _request_done(conversation: Conversation, item: TenantRequest, lang: str) -> ReplyPayload:
+    conversation.last_request_id = item.id
+    text = TEXT["request_done"][lang].format(id=item.id, time=fmt_in_arabic(item.created_at or utcnow()))
+    payload = _pay(finish(conversation, text, lang))
+    payload.request_id = item.id
+    return payload
+
+
+def finish(conversation: Conversation, text: str, lang: str) -> str:
+    """Thank the customer, offer the main menu, and let the chat end by itself if they don't answer."""
+    conversation.intake_stage = "closing"
+    conversation.closing_at = utcnow()
+    conversation.presented_listing_id = None
+    return f"{text}\n\n{THANK_YOU[lang]}"
+
+
+def _main_menu(conversation: Conversation, lang: str, key: str = "role") -> ReplyPayload:
+    conversation.intake_stage = "role"
+    conversation.intake_role = None
+    conversation.pending_request = None
+    conversation.chosen_listing_id = None
+    conversation.presented_listing_id = None
+    conversation.closing_at = None
+    apply_listing_state(conversation, None)
+    reset_flow(conversation)
+    return _pay(TEXT[key][lang])
+
+
+_THANKS_WORDS = {"شكرا", "شكراً", "مشكور", "مشكورين", "يعطيك", "يعطيكم", "تسلم", "تسلمون", "ممتاز", "تمام", "تم", "اوكي", "حسنا", "العفو",
+                 "thanks", "thank", "thx", "ok", "okay", "great", "perfect", "bye", "👍", "🙏", "🌹", "❤️"}
+
+
+def _is_thanks(text: str) -> bool:
+    words = re.sub(r"[!.،,؟?]", " ", (text or "").strip().lower()).split()
+    return bool(words) and len(words) <= 5 and words[0] in _THANKS_WORDS and not _has_any(text, TENANT_WORDS + ["؟", "?", "بس", "لكن", "but "])
 
 
 def _route_free_text(db: Session, conversation: Conversation, wa_id: str, text: str) -> ReplyPayload | None:
@@ -198,7 +324,7 @@ def _route_free_text(db: Session, conversation: Conversation, wa_id: str, text: 
     if not is_lang_ambiguous(text):
         conversation.pref_lang = detect_lang(text)
     lang = _lang(conversation)
-    if _has_any(text, TENANT_WORDS) and not _has_any(text, ["ابي استأجر", "أبي أستأجر", "want to rent", "looking to rent"]):
+    if _is_tenant_message(text):
         return _tenant_entry(db, conversation, wa_id, lang, pending=text)
     if _is_substantive(text):
         conversation.intake_role = "renter"
@@ -219,14 +345,6 @@ def _pay(text: str) -> ReplyPayload:
     return ReplyPayload(text=text)
 
 
-def _tenant_hello(tenant: Tenant | None, conversation: Conversation, lang: str) -> str:
-    if tenant:
-        first = (tenant.name or "").split(" ")[0]
-        place = " – ".join(p for p in [tenant.building, tenant.unit] if p)
-        return (f"أهلاً {first} 👋" + (f" ({place})" if place else "")) if lang == "ar" else (f"Hi {first} 👋" + (f" ({place})" if place else ""))
-    return "شكراً لك 🌟" if lang == "ar" else "Thank you 🌟"
-
-
 def _show_type(settings: Settings, conversation: Conversation, unit_type: str, lang: str) -> ReplyPayload:
     listings = load_live_listings(settings)
     matches = sorted((r for r in listings if r.get("type") == unit_type), key=lambda r: float(r.get("rent_annual") or 0))
@@ -238,22 +356,35 @@ def _show_type(settings: Settings, conversation: Conversation, unit_type: str, l
     conversation.flow_stage = "shown"
     cards, state = build_cards_reply(matches, lang=lang)
     apply_listing_state(conversation, state)
+    places = locations_block(load_property_info(), matches[: state.offset], lang)
+    if places:
+        cards = f"{cards}\n\n{places}"
     intro = TEXT["type_intro"][lang].format(kind=kind, n=len(matches), districts=build_ask_district_for_type(listings, unit_type, lang))
     return _pay(intro + "\n\n" + cards + TEXT["type_tail"][lang])
 
 
-def _log_request(db: Session, conversation: Conversation, tenant: Tenant | None, phone: str, category: str,
-                 text: str) -> TenantRequest:
+def _set_details(item: TenantRequest, conversation: Conversation, db: Session, wa_id: str) -> None:
+    details = tenant_details.load(conversation.tenant_details)
+    item.req_name, item.req_building = details.get("name"), details.get("building")
+    item.req_unit, item.req_contact = details.get("unit"), details.get("contact")
+    item.tenant_note = conversation.tenant_note or tenant_details.summary(details) or None
+    tenant = find_tenant(db, _wa_number(wa_id)) or find_tenant(db, details.get("contact"))
+    item.tenant_id = tenant.id if tenant else None
+    if not item.phone:
+        item.phone = details.get("contact")
+
+
+def _log_request(db: Session, conversation: Conversation, wa_id: str, text: str) -> TenantRequest:
     item = TenantRequest(
-        tenant_id=tenant.id if tenant else None,
-        phone=phone,
-        category=category,
+        phone=_wa_number(wa_id) or conversation.contact_phone,
+        category=conversation.tenant_category or "inquiry",
         text=(text or "").strip()[:2000] or "-",
         status="open",
-        tenant_note=None if tenant else conversation.tenant_note,
+        created_at=utcnow(),
     )
     db.add(item)
     db.flush()
+    conversation.last_request_id = item.id
     return item
 
 
@@ -269,6 +400,10 @@ def handle_intake(
 ) -> ReplyPayload | None:
     """Return the menu reply, or None to let the assistant answer (renters, and anyone who wrote a real question)."""
     stage = conversation.intake_stage
+    # Chats that were in the previous version's tenant menu when this one went live
+    if stage == "tenant_issue":
+        conversation.tenant_category = "maintenance"
+    stage = {"tenant_menu": "tenant_type", "tenant_issue": "tenant_request", "tenant_inquiry": "tenant_request"}.get(stage or "", stage)
     t = _norm(text)
 
     # Explicit "menu" / "0", or the WhatsApp welcome event
@@ -276,11 +411,7 @@ def handle_intake(
         if is_welcome or stage is None or conversation.pref_lang not in {"ar", "en"}:
             conversation.intake_stage = "lang"
             return _pay(TEXT["lang"])
-        conversation.intake_stage = "role"
-        conversation.intake_role = None
-        apply_listing_state(conversation, None)
-        reset_flow(conversation)
-        return _pay(TEXT["role"][_lang(conversation)])
+        return _main_menu(conversation, _lang(conversation))
 
     # First message ever: always the Arabic + English greeting with the language choice.
     # If they already asked something, remember it and answer it once the language is chosen.
@@ -296,7 +427,7 @@ def handle_intake(
             pending = conversation.pending_request
             conversation.pending_request = None
             if pending:
-                if _has_any(pending, TENANT_WORDS) and not _has_any(pending, ["ابي استأجر", "أبي أستأجر", "want to rent", "looking to rent"]):
+                if _is_tenant_message(pending):
                     return _tenant_entry(db, conversation, wa_id, choice, pending=pending)
                 # A renter's question: the assistant answers it now, in the chosen language.
                 conversation.intake_role = "renter"
@@ -313,9 +444,47 @@ def handle_intake(
 
     lang = _lang(conversation)
 
+    # --- After the thank-you message, or once the chat has ended -------------------------
+    if stage == "closing" and conversation.closing_at and utcnow() - conversation.closing_at > timedelta(minutes=settings.closing_minutes):
+        stage = conversation.intake_stage = "closed"
+
+    if stage == "closing":
+        if t == "1":
+            return _main_menu(conversation, lang)
+        if media_id and not t:
+            return _pay(TEXT["text_only" if conversation.intake_role == "tenant" else "renter_media"][lang])
+        if _is_thanks(text):
+            conversation.intake_stage = "closed"
+            return _pay(TEXT["youre_welcome"][lang])
+        if t.isdigit() or not t:
+            return _pay(TEXT["closing_hint"][lang])
+        if conversation.intake_role == "tenant":
+            if _has_any(text, RENTING_PHRASES):
+                return _route_free_text(db, conversation, wa_id, text)
+            item = db.get(TenantRequest, conversation.last_request_id) if conversation.last_request_id else None
+            if item is not None and item.status != "done":
+                # A detail they forgot ("الدور الثاني"): keep it with the same request.
+                item.text = f"{item.text}\n+ {text.strip()}"[:4000]
+                return _pay(finish(conversation, TEXT["request_added"][lang].format(id=item.id), lang))
+        return _route_free_text(db, conversation, wa_id, text) if _is_tenant_message(text) else _to_assistant(conversation, text)
+
+    if stage == "rating":
+        conversation.intake_stage = "closed"
+        item = db.get(TenantRequest, conversation.last_request_id) if conversation.last_request_id else None
+        if t in {"1", "2", "3", "4", "5"} and item is not None:
+            item.rating = int(t)
+            return _pay(TEXT["rated" if int(t) >= 3 else "rated_low"][lang])
+        stage = "closed"
+
+    if stage == "closed":
+        if _is_thanks(text):
+            return _pay(TEXT["youre_welcome"][lang])
+        if not t or t.isdigit() or _is_pure_greeting(text) or not _is_substantive(text):
+            return _main_menu(conversation, lang, "welcome_back")
+        return _route_free_text(db, conversation, wa_id, text)
+
     if stage == "role":
         if t == "1" or (len(t.split()) <= 2 and _choice(text, {"tenant": ["tenant", "مستأجر", "مستاجر", "ساكن"]})):
-            conversation.intake_role = "tenant"
             return _tenant_entry(db, conversation, wa_id, lang)
         if t == "2" or (len(t.split()) <= 2 and _choice(text, {"renter": ["rent", "looking", "renting", "ابحث", "أبحث", "إيجار", "ايجار", "استئجار", "استأجر"]})):
             conversation.intake_role = "renter"
@@ -338,6 +507,8 @@ def handle_intake(
             return _show_type(settings, conversation, choice, lang)
         if media_id and not t:
             return _pay(TEXT["rent_type"][lang])
+        if _is_tenant_message(text):
+            return _tenant_entry(db, conversation, wa_id, lang, pending=text)
         if choice or _is_substantive(text):
             # e.g. "مكتب في العليا بحدود 150 ألف" — let the assistant answer the whole request
             conversation.intake_stage = "done"
@@ -347,76 +518,87 @@ def handle_intake(
             return None
         return _pay(TEXT["rent_type"][lang])
 
-    if stage == "tenant_id":
-        if not t and not media_id:
+    # --- Tenants ---------------------------------------------------------------------------
+    if stage in {"tenant_type", "tenant_same", "tenant_id", "tenant_request"} and media_id and not t:
+        return _pay(TEXT["text_only"][lang])
+
+    if stage == "tenant_type":
+        if t in {"1", "2"}:
+            conversation.tenant_category = "maintenance" if t == "1" else "inquiry"
+            conversation.pending_request = None
+            return _ask_details(db, conversation, wa_id, lang)
+        if not t or t.isdigit() or _is_pure_greeting(text) or _is_thanks(text):
+            return _pay(TEXT["tenant_type"][lang])
+        if len(t.split()) <= 2 and _choice(text, {"m": ["صيانة", "صيانه", "عطل", "بلاغ", "maintenance", "fault"]}):
+            conversation.tenant_category = "maintenance"
+            return _ask_details(db, conversation, wa_id, lang)
+        if len(t.split()) <= 2 and _choice(text, {"q": ["استفسار", "طلب", "inquiry", "question", "request"]}):
+            conversation.tenant_category = "inquiry"
+            return _ask_details(db, conversation, wa_id, lang)
+        # They described it straight away: save it now, then ask who they are.
+        return _tenant_entry(db, conversation, wa_id, lang, pending=text)
+
+    if stage == "tenant_same":
+        if t in {"1", "نعم", "ايوه", "أيوه", "اي", "ايه", "yes", "ok", "تمام"}:
+            conversation.tenant_note = None
+            return _details_complete(db, conversation, wa_id, lang)
+        conversation.tenant_details = None
+        conversation.intake_stage = stage = "tenant_id"
+        if t in {"2", "لا", "no"} or t.isdigit() or not t:
             return _pay(TEXT["tenant_id"][lang])
-        if media_id and not t:
-            return _pay(TEXT["text_only"][lang])
-        if t.isdigit() or len(t) < 4 or len(t.split()) < 2:
-            # "1", "ok"… is not a name + building + unit
-            return _pay(TEXT["tenant_id_again"][lang])
-        conversation.tenant_note = (text or "").strip()[:500]
-        pending = conversation.pending_request
-        if pending and pending.startswith("req:"):
-            # The problem is already in the CRM: attach who they are to it.
-            conversation.pending_request = None
-            item = db.get(TenantRequest, int(pending[4:])) if pending[4:].isdigit() else None
-            conversation.intake_stage = "tenant_menu"
-            if item is not None:
-                item.tenant_note = conversation.tenant_note
-                what = ("بلاغك" if item.category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if item.category == "maintenance" else "inquiry")
-                return _pay(TEXT["logged_pending"][lang].format(what=what, id=item.id))
-            return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(None, conversation, lang)))
-        if pending:
-            conversation.pending_request = None
-            category = "maintenance" if _has_any(pending, ISSUE_WORDS) else "inquiry"
-            item = _log_request(db, conversation, None, wa_id, category, pending)
-            conversation.intake_stage = "tenant_menu"
-            what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
-            return _pay(TEXT["logged_pending"][lang].format(what=what, id=item.id))
-        conversation.intake_stage = "tenant_menu"
-        return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(None, conversation, lang)))
+        # anything else: they typed the new details directly
 
-    tenant = find_tenant(db, wa_id) if conversation.intake_role == "tenant" else None
+    if stage == "tenant_id":
+        details = tenant_details.load(conversation.tenant_details)
+        first_try = not details
+        if not t or (t.isdigit() and len(t) <= 1) or _is_pure_greeting(text) or _is_thanks(text):
+            return _pay(TEXT["tenant_id"][lang])  # "1", "ok"… is not a name + building + unit
+        found = tenant_details.parse_details(text, own_number=_wa_number(wa_id))
+        if first_try and _has_any(text, ISSUE_WORDS) and not ({"building", "unit", "contact"} & set(found)):
+            # They wrote the problem instead of the details: keep it, then ask again.
+            if not (conversation.pending_request or "").startswith("req:"):
+                conversation.tenant_category = conversation.tenant_category or "maintenance"
+                item = _log_request(db, conversation, wa_id, text)
+                conversation.pending_request = f"req:{item.id}"
+                return _pay(TEXT["tenant_id_pending"][lang].format(id=item.id) + TEXT["tenant_id"][lang])
+            return _pay(TEXT["tenant_id"][lang])
+        gaps = tenant_details.missing(details)
+        if not first_try and len(gaps) == 1 and gaps[0] not in found:
+            found = {gaps[0]: text.strip()[:128]}  # the answer to the one thing we asked for
+        details.update({k: v for k, v in found.items() if not details.get(k)})
+        conversation.tenant_details = tenant_details.dump(details)
+        note = " | ".join(x for x in [None if first_try else conversation.tenant_note, " ".join(text.split())] if x)
+        conversation.tenant_note = note[:500]
+        gaps = tenant_details.missing(details)
+        if gaps and first_try:
+            return _pay(TEXT["tenant_missing"][lang].format(fields="\n".join(FIELD_LABELS[g][lang] for g in gaps)))
+        # Asked once already: don't hold the request back over a missing detail.
+        if not details.get("contact") and _wa_number(wa_id):
+            details["contact"] = wa_id
+            conversation.tenant_details = tenant_details.dump(details)
+        return _details_complete(db, conversation, wa_id, lang)
 
-    if stage == "tenant_menu":
-        if media_id and not t:
-            return _pay(TEXT["text_only"][lang])
-        if t in {"1"}:
-            conversation.intake_stage = "tenant_issue"
-            return _pay(TEXT["tenant_issue"][lang])
-        if t in {"2"}:
-            conversation.intake_stage = "tenant_inquiry"
-            return _pay(TEXT["tenant_inquiry"][lang])
-        if not t:
-            return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
-        if _is_pure_greeting(text):
-            return _pay(TEXT["tenant_menu"][lang].format(hello=_tenant_hello(tenant, conversation, lang)))
-        # Free text from a tenant = a report or inquiry, saved straight away.
-        category = "maintenance" if _has_any(text, ISSUE_WORDS) else "inquiry"
-        item = _log_request(db, conversation, tenant, wa_id, category, text)
-        what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
-        return _pay(TEXT["logged"][lang].format(what=what, id=item.id))
+    if stage == "tenant_request":
+        category = "maintenance" if conversation.tenant_category == "maintenance" else "inquiry"
+        if not t or t.isdigit() or _is_pure_greeting(text) or _is_thanks(text):
+            return _pay(TEXT[f"tenant_request_{category}"][lang])
+        item = _log_request(db, conversation, wa_id, text)
+        _set_details(item, conversation, db, wa_id)
+        return _request_done(conversation, item, lang)
 
-    if stage in {"tenant_issue", "tenant_inquiry"}:
-        if media_id and not t:
-            return _pay(TEXT["text_only"][lang])
-        if not t:
-            return _pay(TEXT[stage][lang])
-        category = "maintenance" if stage == "tenant_issue" else "inquiry"
-        item = _log_request(db, conversation, tenant, wa_id, category, text)
-        conversation.intake_stage = "tenant_menu"
-        what = ("بلاغك" if category == "maintenance" else "استفسارك") if lang == "ar" else ("report" if category == "maintenance" else "inquiry")
-        return _pay(TEXT["logged"][lang].format(what=what, id=item.id))
-
-    # stage == "done": renters talk to the assistant
+    # --- stage == "done": renters talk to the assistant ---------------------------------------
     if media_id and not t:
         return _pay(TEXT["renter_media"][lang])
     if idle_hours is not None and idle_hours >= 12 and _is_pure_greeting(text):
-        conversation.intake_stage = "role"
-        conversation.intake_role = None
-        apply_listing_state(conversation, None)
-        reset_flow(conversation)
-        conversation.chosen_listing_id = None
-        return _pay(TEXT["welcome_back"][lang])
+        return _main_menu(conversation, lang, "welcome_back")
+    return None
+
+
+def _to_assistant(conversation: Conversation, text: str) -> None:
+    """The customer has another question after the hand-over: the assistant carries on helping."""
+    if not is_lang_ambiguous(text):
+        conversation.pref_lang = detect_lang(text)
+    conversation.intake_stage = "done"
+    conversation.intake_role = "renter"
+    conversation.closing_at = None
     return None

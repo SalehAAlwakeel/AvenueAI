@@ -1,10 +1,8 @@
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
-
-from sqlalchemy import inspect, text
 
 from app.config import get_settings
 from app.models import Base, Conversation, Message
@@ -18,7 +16,19 @@ engine = create_engine(
     settings.database_url,
     connect_args={"check_same_thread": False} if settings.database_url.startswith("sqlite") else {},
 )
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+if settings.database_url.startswith("sqlite"):
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")  # readers don't block the writer
+        cursor.execute("PRAGMA busy_timeout=10000")
+        cursor.close()
+
+
+# Objects stay readable after commit: the webhook commits before every slow step (AI, WhatsApp,
+# transcription) so the database is never locked while another customer is waiting for a reply.
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
 def _migrate_conversation_columns() -> None:
@@ -76,9 +86,16 @@ def init_db() -> None:
     _add_missing_columns(
         "conversations",
         {"intake_stage": "VARCHAR(16)", "intake_role": "VARCHAR(8)", "tenant_note": "TEXT",
-         "chosen_listing_id": "VARCHAR(32)", "contact_phone": "VARCHAR(32)", "pending_request": "TEXT"},
+         "chosen_listing_id": "VARCHAR(32)", "contact_phone": "VARCHAR(32)", "pending_request": "TEXT",
+         "presented_listing_id": "VARCHAR(32)", "tenant_category": "VARCHAR(16)", "tenant_details": "TEXT",
+         "last_request_id": "INTEGER", "closing_at": "DATETIME"},
     )
-    _add_missing_columns("tenant_requests", {"media_ids": "TEXT", "tenant_note": "TEXT"})
+    _add_missing_columns(
+        "tenant_requests",
+        {"media_ids": "TEXT", "tenant_note": "TEXT", "req_name": "VARCHAR(255)", "req_building": "VARCHAR(128)",
+         "req_unit": "VARCHAR(128)", "req_contact": "VARCHAR(32)", "responded_at": "DATETIME", "closed_at": "DATETIME",
+         "notify_responded": "VARCHAR(16)", "notify_closed": "VARCHAR(16)", "staff_note": "TEXT", "rating": "INTEGER"},
+    )
 
 
 def get_db() -> Generator[Session, None, None]:

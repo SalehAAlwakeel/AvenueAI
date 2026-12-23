@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from app.ai import generate_reply
 from app.config import Settings, get_settings
@@ -14,9 +15,10 @@ from app.crm import find_phone_in_text, normalize_phone, record_inquiry
 from app.database import SessionLocal, get_or_create_conversation, get_recent_messages, save_message
 from app.listings import load_live_listings
 from app.handover import team_alert_text
-from app.intake import ISSUE_WORDS
-from app.models import TenantRequest
+from app.intake import finish, handle_intake, tenant_menu_for
+from app.models import Lead, TenantRequest
 from app.reply_layer import ReplyPayload
+from app.request_tracking import department_alert_text, get_setting
 from app.whatsapp import send_text_message_sync
 
 logger = logging.getLogger(__name__)
@@ -62,9 +64,13 @@ class CallbackIn(BaseModel):
 
 
 WEBSITE_WHATSAPP = "+966 59 202 8028"
-TENANT_WEB_NOTE = {
-    "ar": "✅ سجّلنا طلبك برقم #{id} وسيتابعه فريقنا.\nللمتابعة أسرع راسلنا على واتساب {wa} واذكر اسمك واسم المبنى ورقم الوحدة.",
-    "en": "✅ We've logged your request as #{id} and our team will follow up.\nFor a faster follow-up, message us on WhatsApp {wa} with your name, building and unit number.",
+PHONE_ASK = {
+    "ar": "فضلاً اكتب رقم جوالك ليتواصل معك الفريق.",
+    "en": "Please type your mobile number so the team can reach you.",
+}
+PHONE_THANKS = {
+    "ar": "✅ وصلنا رقمك وسيتواصل معك فريق التأجير قريباً.",
+    "en": "✅ Got your number. Our leasing team will contact you soon.",
 }
 
 
@@ -79,6 +85,21 @@ def _alert_team_sync(settings: Settings, name: str | None, phone: str | None, ha
         logger.warning("Could not alert the leasing team about a website visitor (24-hour window?)")
 
 
+def _alert_department_sync(settings: Settings, request_id: int) -> None:
+    db = SessionLocal()
+    try:
+        number = re.sub(r"\D", "", get_setting(db, "department_phone"))
+        item = db.get(TenantRequest, request_id)
+        body = department_alert_text(settings, item) if number and item else None
+    finally:
+        db.close()
+    if body:
+        try:
+            send_text_message_sync(settings, number, body)
+        except Exception:
+            logger.warning("Could not alert the department about request %s (24-hour window?)", request_id)
+
+
 @router.post("/chat")
 def chat(body: ChatIn, request: Request, background: BackgroundTasks, settings: Settings = Depends(get_settings)) -> dict:
     _rate_limit(request)
@@ -91,9 +112,37 @@ def chat(body: ChatIn, request: Request, background: BackgroundTasks, settings: 
         if phone:
             conversation.contact_phone = phone
         save_message(db, key, "user", text)
+        db.flush()
+
+        # Once the chat reached a menu step (tenant request, thank-you, main menu) the same menu as WhatsApp answers.
+        ai_lang = None
+        if conversation.intake_stage not in {None, "done"}:
+            lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
+            lead = db.scalar(select(Lead).where(Lead.contact_key == key))
+            if conversation.intake_stage == "closing" and conversation.intake_role != "tenant" and phone and lead is not None:
+                # They sent their number after the hand-over: pass it on.
+                record_inquiry(db, settings, contact_key=key, channel="website", phone=phone, conversation=conversation)
+                units = [f"{lead.interest_unit} — {lead.interest_building}"] if lead.interest_unit else []
+                handover = {"units": units, "reason": "wants_to_rent", "summary": f"أرسل رقم جواله بعد التحويل: +{phone}"}
+                reply = finish(conversation, PHONE_THANKS[lang], lang)
+                save_message(db, key, "assistant", reply)
+                db.commit()
+                background.add_task(_alert_team_sync, settings, lead.name, phone, handover, lead.id)
+                return {"reply": reply, "images": [], "videos": []}
+            menu = handle_intake(db, settings, conversation, key, text)
+            if menu is not None and menu.ai_question:
+                text, ai_lang, menu = menu.ai_question, conversation.pref_lang, None
+            if menu is not None:
+                save_message(db, key, "assistant", menu.text)
+                db.commit()
+                if menu.request_id:
+                    background.add_task(_alert_department_sync, settings, menu.request_id)
+                return {"reply": menu.text, "images": [], "videos": []}
+
         history = get_recent_messages(db, key, limit=24)
+        db.commit()  # release the database before the AI call, or other customers get no answer
         try:
-            payload = generate_reply(settings, history[:-1], text, conversation, False, "website")
+            payload = generate_reply(settings, history[:-1], text, conversation, False, "website", ai_lang)
         except Exception:
             # AI temporarily unavailable: still answer politely and keep the lead.
             logger.exception("AI reply failed for website chat")
@@ -103,22 +152,20 @@ def chat(body: ChatIn, request: Request, background: BackgroundTasks, settings: 
                       if ar else f"Sorry, I couldn't answer just now. Our team can help on WhatsApp {WEBSITE_WHATSAPP}"),
             )
         reply = payload.text
+        lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
+        images = payload.image_urls + [a["url"] for a in payload.attachments if a["kind"] == "image"]
+        for item in payload.attachments:  # floor plans as links the visitor can open
+            reply += f"\n📐 {item['filename']}: {item['url']}"
         if payload.tenant_switch:
-            # Existing tenant writing on the website: save the request in the CRM right away.
-            lang = conversation.pref_lang if conversation.pref_lang in {"ar", "en"} else "ar"
-            is_issue = any(w in text.lower() for w in ISSUE_WORDS)
-            req = TenantRequest(
-                tenant_id=None,
-                phone=phone or conversation.contact_phone,
-                category="maintenance" if is_issue else "inquiry",
-                text=text[:2000],
-                status="open",
-                tenant_note=("من الموقع" + (f" — {body.name}" if body.name else "")),
-            )
-            db.add(req)
-            db.flush()
-            note = TENANT_WEB_NOTE[lang].format(wa=WEBSITE_WHATSAPP, id=req.id)
-            reply = f"{reply}\n\n{note}".strip()
+            # Existing tenant writing on the website: the request is saved at once, then the same steps as WhatsApp.
+            reply = f"{reply}\n\n{tenant_menu_for(db, conversation, key, text)}".strip()
+            save_message(db, key, "assistant", reply)
+            db.commit()
+            return {"reply": reply, "images": images, "videos": payload.video_urls}
+        if payload.handover:
+            if not conversation.contact_phone:
+                reply += f"\n\n{PHONE_ASK[lang]}"
+            reply = finish(conversation, reply, lang)
         save_message(db, key, "assistant", reply)
         notes = []
         if payload.profile_note:
@@ -142,7 +189,7 @@ def chat(body: ChatIn, request: Request, background: BackgroundTasks, settings: 
         db.commit()
         if payload.handover:
             background.add_task(_alert_team_sync, settings, lead_name, lead_phone, payload.handover, lead_id)
-        return {"reply": reply, "images": payload.image_urls, "videos": payload.video_urls}
+        return {"reply": reply, "images": images, "videos": payload.video_urls}
     except HTTPException:
         raise
     except Exception:

@@ -98,14 +98,16 @@ def test_whatsapp_menu_english(client, no_whatsapp_sends):
 def test_unregistered_tenant_issue_text_only(client, no_whatsapp_sends):
     for t in ["مرحبا", "1", "1"]:
         _wa_post(client, "966577777777", t)
-    assert "اكتب اسمك" in no_whatsapp_sends[-1][1]
-    _wa_post(client, "966577777777", "فهد – صالح أفنيو – شقة 4")
-    assert "الإبلاغ عن عطل" in no_whatsapp_sends[-1][1]
+    assert "طلب صيانة" in no_whatsapp_sends[-1][1]
     _wa_post(client, "966577777777", "1")
-    _wa_post(client, "966577777777", "المكيف لا يعمل")
-    assert "#" in no_whatsapp_sends[-1][1]
+    for field in ("اسم المستأجر", "المبنى", "رقم الوحدة", "رقم التواصل"):
+        assert field in no_whatsapp_sends[-1][1]
     _wa_media(client, "966577777777", "123456789")
     assert "نصاً فقط" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966577777777", "فهد – صالح أفنيو – شقة 4 – 0577777777")
+    assert "يرجى تزويدنا بطلبك" in no_whatsapp_sends[-1][1]
+    _wa_post(client, "966577777777", "المكيف لا يعمل")
+    assert "#" in no_whatsapp_sends[-1][1]
     db = SessionLocal()
     req = db.query(TenantRequest).filter_by(phone="966577777777").one()
     assert req.category == "maintenance" and req.text == "المكيف لا يعمل" and not req.media_ids
@@ -154,8 +156,9 @@ def test_tenant_import_and_tenant_mode(client, no_whatsapp_sends):
     page = client.get("/crm/tenants", auth=AUTH)
     assert "سارة أحمد" in page.text and "966550000002" in page.text
 
-    for t in ["مرحبا", "1", "1"]:
+    for t in ["مرحبا", "1", "1", "1"]:
         _wa_post(client, "966550000002", t, name="Sara")
+    # Registered number: confirm the saved details instead of typing them again
     assert "سارة" in no_whatsapp_sends[-1][1] and "مكتب 13" in no_whatsapp_sends[-1][1]
     _wa_post(client, "966550000002", "1", name="Sara")
     _wa_post(client, "966550000002", "عندي تسريب مياه في المكتب", name="Sara")
@@ -220,8 +223,11 @@ def test_whatsapp_choosing_unit_hands_over_to_leasing_number(client, no_whatsapp
     for t in ["السلام عليكم", "1", "2", "2"]:  # Arabic → renting → offices
         _wa_post(client, wa, t, name="Sara")
     assert "المتاح حالياً من المكاتب" in no_whatsapp_sends[-1][1]
-    before = len(no_whatsapp_sends)
     _wa_post(client, wa, "1", name="Sara")  # picks the first office shown
+    assert "📍 الموقع" in no_whatsapp_sends[-1][1] and "هل تناسبك هذه الوحدة؟" in no_whatsapp_sends[-1][1]
+    assert not [1 for to, _ in no_whatsapp_sends if to == "966554898000"], "not handed over before they agree"
+    before = len(no_whatsapp_sends)
+    _wa_post(client, wa, "1", name="Sara")  # yes, it suits me
     new = no_whatsapp_sends[before:]
     to_customer = [b for to, b in new if to == wa]
     to_team = [b for to, b in new if to == "966554898000"]
